@@ -1733,7 +1733,7 @@ onUnmounted(() => {
               <h5>模型 <em>{{ modelState }}</em></h5>
               <p class="note">
                 Helm 不自带模型，走 OpenAI 兼容的 /chat/completions。Base URL 填到域名或 /v1 都行。
-                Key 存 Windows 凭据管理器，不写进数据库——整个数据目录拷给别人也不泄露。
+                Key 存系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串 / Linux 内核 keyutils），不写进数据库——整个数据目录拷给别人也不泄露。
               </p>
               <div class="provrow">
                 <button

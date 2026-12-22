@@ -1,6 +1,6 @@
 [package]
 name = "helm"
-version = "0.98.0"
+version = "0.99.0"
 description = "Helm — 个人 PC 控制中心"
 authors = ["GavinDuan"]
 license = "MIT"
@@ -70,14 +70,14 @@ pdf-extract = "0.12"
 
 # API Key 进系统凭据管理器，不进数据库（ARCHITECTURE §17.2）：
 # 整个数据目录拷给别人也不该泄露 Key。keyring 默认不带任何平台后端——必须显式按平台启用：
-# Windows 走 Credential Manager（见上面的 windows 目标表），macOS 走 Keychain，
-# Linux 走 Secret Service（dbus-secret-service + 纯 Rust 加密；vendored 静态编 OpenSSL，免系统头文件）。
+# Windows 走 Credential Manager（见下面的 windows 目标表），macOS 走 Keychain，
+# Linux 走内核 keyutils（linux-native：纯 Rust，不需要 D-Bus / libdbus-1 / OpenSSL 头文件）。
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+keyring = { version = "3", features = ["linux-native"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.57", features = [
@@ -112,6 +112,11 @@ windows = { version = "0.57", features = [
 # 开机启动：只读写 HKCU\...\Run 里的一个值，不值得为它引一整个 autostart 插件。
 winreg = "0.52"
 keyring = { version = "3", features = ["windows-native"] }
+
+# Unix（macOS / Linux）的底层能力（v0.99）：本地时区 localtime_r、进程组 kill(-pid)、/proc 探测、
+# 开机自启文件、抓屏解码。libc 是 sysinfo 已经带进来的传递依赖，不新增包。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.dev]
 incremental = true

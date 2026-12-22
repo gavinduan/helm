@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 use crate::db::{self, Db};
 
@@ -340,7 +340,15 @@ fn win_set_rect(win: &WebviewWindow, r: Rect) {
 }
 
 #[cfg(not(windows))]
-fn win_set_rect(_win: &WebviewWindow, _r: Rect) {}
+fn win_set_rect(win: &WebviewWindow, r: Rect) {
+    // macOS / Linux 没有 Win32 的 SetWindowPos：用 tao 的物理像素定位与尺寸接口，
+    // 先定尺寸再摆位置（部分窗口管理器会按尺寸修正位置）。
+    let _ = win.set_size(PhysicalSize::new(r.w, r.h));
+    let _ = win.set_position(PhysicalPosition::new(r.x, r.y));
+    if let Ok(mut g) = IGNORE_UNTIL.lock() {
+        *g = Some(Instant::now() + Duration::from_millis(SETTLE_MS));
+    }
+}
 
 /// 窗口移动 / 改尺寸时由 lib.rs 的事件处理调用（只在正常窗口态落库）；
 /// 同时观察全屏边沿：切圆角、记 fullscreen 标记。返回 Some(fs) 表示全屏状态刚翻转。

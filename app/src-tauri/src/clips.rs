@@ -387,8 +387,15 @@ pub fn spawn_watcher(app: tauri::AppHandle) {
     });
 }
 
+/// 非 Windows 没有系统级的剪贴板更新通知可挂，起一个轮询线程，每 ~600ms 读一次剪贴板文本。
 #[cfg(not(windows))]
-pub fn spawn_watcher(_app: tauri::AppHandle) {}
+pub fn spawn_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        if let Err(e) = unix::watch_loop(app) {
+            eprintln!("[helm] 剪贴板监听退出：{e}");
+        }
+    });
+}
 
 #[cfg(windows)]
 mod win {
@@ -792,23 +799,535 @@ mod win {
     }
 }
 
-// ---------------------------------------------------------------- 非 Windows 占位
+// ---------------------------------------------------------------- 非 Windows（macOS / Linux）
+
+/// 把一个本地路径变成 file:// URI（RFC 8089：本机路径的 authority 为空，所以是三个斜杠）。
+/// 只保留 ASCII 字母数字和 -._~/:`，其余 UTF-8 字节（空格、中文、括号、#、%…）一律百分号编码。
+/// 纯函数放在跨平台位置：Linux 的 wl-copy 写 text/uri-list 用它，Windows 上的单测也跑它。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn path_to_file_uri(path: &str) -> String {
+    if path.starts_with("file://") {
+        return path.to_string();
+    }
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let abs = if drive {
+        // Windows 盘符路径（历史里可能存着）：反斜杠归一成正斜杠，file:///C:/…
+        format!("/{}", path.replace('\\', "/"))
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path).to_string_lossy().into_owned(),
+            Err(_) => path.to_string(),
+        }
+    };
+    // 相对路径在 Windows 上 join 出来带反斜杠：统一成正斜杠，否则会被当成要编码的字符。
+    let abs = abs.replace('\\', "/");
+    let abs = if abs.starts_with('/') { abs } else { format!("/{abs}") };
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(abs.len() + 16);
+    out.push_str("file://");
+    for &b in abs.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// text/uri-list（RFC 2483）：每行一个 URI，行尾 CRLF，最后一行也有 CRLF。空项跳过。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn uri_list(paths: &[String]) -> String {
+    let mut out = String::new();
+    for p in paths {
+        if p.is_empty() {
+            continue;
+        }
+        out.push_str(&path_to_file_uri(p));
+        out.push_str("\r\n");
+    }
+    out
+}
 
 #[cfg(not(windows))]
-fn put_text(_t: &str) -> Result<(), String> {
-    Err("剪贴板目前只实现了 Windows".into())
-}
-#[cfg(not(windows))]
-fn put_files(_f: &[String]) -> Result<(), String> {
-    Err("剪贴板目前只实现了 Windows".into())
-}
-#[cfg(not(windows))]
-fn put_image(_p: &[u8]) -> Result<(), String> {
-    Err("剪贴板目前只实现了 Windows".into())
+mod unix {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// 轮询间隔：非 Windows 没有可挂的系统剪贴板通知，只能定时看一眼。
+    const POLL_MS: u64 = 600;
+    /// 写剪贴板时最多等工具多久。到点还活着就当作成功（它在后台持有选择），交给回收线程 wait。
+    const PUT_TIMEOUT: Duration = Duration::from_millis(2000);
+
+    /// 清掉自己留下的写回标记（只在标记仍是自己设的那个时清，别误伤后一次写回）。
+    fn clear_suppress(h: u64) {
+        let mut g = SUPPRESS.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == Some(h) {
+            *g = None;
+        }
+    }
+
+    /// 采到一条就告诉前端一次，与 Windows 的 win::announce 同一条事件。
+    fn announce(app: &tauri::AppHandle, clip: Option<Clip>) {
+        use tauri::Emitter;
+        if let Some(c) = clip {
+            let _ = app.emit("clip", c);
+        }
+    }
+
+    /// 跑一个短命令并把 stdout/stderr 读干净，最多等 timeout；超时就杀掉。
+    /// 退出码 0 且没超时返回 stdout；失败返回一句原因。读者各占一个线程，管道写满也不会互锁。
+    fn run_capture(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>, String> {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("启动失败：{e}"))?;
+        let mut out = child.stdout.take().ok_or_else(|| "拿不到输出管道".to_string())?;
+        let mut err = child.stderr.take().ok_or_else(|| "拿不到错误管道".to_string())?;
+        let out_t = std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = out.read_to_end(&mut v);
+            v
+        });
+        let err_t = std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = err.read_to_end(&mut v);
+            v
+        });
+        let started = Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+            }
+        };
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
+        if timed_out {
+            return Err("等待超时".into());
+        }
+        match status {
+            Some(st) if st.success() => Ok(stdout),
+            Some(st) => {
+                let msg = String::from_utf8_lossy(&stderr).trim().to_string();
+                if msg.is_empty() {
+                    Err(format!("退出码 {}", st.code().unwrap_or(-1)))
+                } else {
+                    Err(msg.lines().next().unwrap_or_default().to_string())
+                }
+            }
+            None => Err("没能等到进程结束".into()),
+        }
+    }
+
+    /// 把 input 从 stdin 喂给命令；stdout/stderr 丢弃，不占用调用方终端。
+    /// xclip / wl-copy 这类工具常 fork 一个子进程在后台持有剪贴板选择，所以：
+    /// - 先短暂等它退出，拿到退出码判断成功与否（失败好换下一个工具）；
+    /// - 到点还没退出的当作成功，剩余的子进程交给后台线程 wait，免得日后变僵尸。
+    fn feed(mut cmd: Command, input: &[u8], timeout: Duration) -> Result<(), String> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("启动失败：{e}"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| "拿不到标准输入管道".to_string())?;
+        // 写线程要 'static：把待写字节拷一份进去（文本最大 200KB，拷贝可以忽略）。
+        let data = input.to_vec();
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let writer = std::thread::spawn(move || {
+            let ok = stdin.write_all(&data).and_then(|_| stdin.flush()).is_ok();
+            drop(stdin);
+            let _ = tx.send(ok);
+        });
+        let started = Instant::now();
+        let mut status = None;
+        let mut write_ok = None;
+        loop {
+            if status.is_none() {
+                if let Ok(Some(st)) = child.try_wait() {
+                    status = Some(st);
+                }
+            }
+            if write_ok.is_none() {
+                if let Ok(ok) = rx.try_recv() {
+                    write_ok = Some(ok);
+                }
+            }
+            if status.is_some() && write_ok.is_some() {
+                break;
+            }
+            if started.elapsed() >= timeout {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match status {
+            Some(st) => {
+                if !st.success() {
+                    // 失败退出：管道写端已关，写线程会自行结束（EPIPE 或写完）。后台收尾，不在这里等。
+                    let _ = std::thread::Builder::new()
+                        .name("helm-clip-reap".into())
+                        .spawn(move || {
+                            let _ = writer.join();
+                        });
+                    return Err(format!("退出码 {}", st.code().unwrap_or(-1)));
+                }
+                // 成功退出：确认输入真的写完了（大输入要等子进程读走才算完）。给一小段宽限，
+                // 仍没结束就交给后台收尾，不卡住调用方。
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(true) => {
+                        let _ = writer.join();
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        let _ = writer.join();
+                        Err("写入标准输入中断".into())
+                    }
+                    Err(_) => {
+                        let _ = std::thread::Builder::new()
+                            .name("helm-clip-reap".into())
+                            .spawn(move || {
+                                let _ = writer.join();
+                            });
+                        Ok(())
+                    }
+                }
+            }
+            None => {
+                // 还在跑（多半 fork 后在后台持有选择）：不杀它，也不阻塞调用方。
+                // 后台线程负责收尸（wait）并等写线程结束，免得留下僵尸或悬挂线程。
+                let _ = std::thread::Builder::new()
+                    .name("helm-clip-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                        let _ = writer.join();
+                    });
+                if write_ok == Some(false) {
+                    return Err("写入标准输入失败".into());
+                }
+                Ok(())
+            }
+        }
+    }
+    // ------------------------------------------------------------ 监听（轮询文本）
+
+    /// 与 Windows 的 win::watch_loop 对应的轮询线程：每 ~600ms 读一次当前剪贴板文本，
+    /// 变了（按内容哈希比）且记录没暂停，就走同一套 record_text 入库并 emit "clip"。
+    /// 写回标记 SUPPRESS 与 Windows 同义：put_text / put_files 自己写的那条跳过，不把旧记录顶到最前。
+    pub(super) fn watch_loop(app: tauri::AppHandle) -> Result<(), String> {
+        let mut last: Option<u64> = None;
+        loop {
+            match read_text() {
+                Some(text) if !text.is_empty() => {
+                    let h = fnv1a(&text);
+                    let changed = last != Some(h);
+                    last = Some(h);
+                    // 即使文本没变也要看一眼标记并清掉：否则「写回当前已在顶部的条目」会留下过期的标记，
+                    // 之后用户真的复制同一段文字时被误跳过。
+                    let skip = {
+                        let mut g = SUPPRESS.lock().unwrap_or_else(|e| e.into_inner());
+                        if *g == Some(h) {
+                            *g = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed && !skip {
+                        let state = tauri::Manager::state::<crate::AppState>(&app);
+                        let db = &state.db;
+                        if recording(db) {
+                            announce(&app, record_text(db, &text).ok().flatten());
+                        }
+                    }
+                }
+                // 剪贴板里现在是图片 / 文件 / 空：清掉「上次看到的文本」，
+                // 这样之后重新复制同一段文字还会被当成一次新的复制。
+                _ => last = None,
+            }
+            std::thread::sleep(Duration::from_millis(POLL_MS));
+        }
+    }
+
+    // ------------------------------------------------------------ macOS
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn put_text(text: &str) -> Result<(), String> {
+        let h = fnv1a(text);
+        *SUPPRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        // pbcopy 把 stdin 原样放进剪贴板；退出码非 0 才算失败。
+        let cmd = Command::new("pbcopy");
+        match feed(cmd, text.as_bytes(), PUT_TIMEOUT) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                clear_suppress(h);
+                Err(format!("写文本到剪贴板失败（pbcopy）：{e}"))
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn put_files(files: &[String]) -> Result<(), String> {
+        if files.is_empty() {
+            return Err("没有要放进剪贴板的文件".into());
+        }
+        // 路径从 argv 进 AppleScript（on run argv），不用拼进脚本字符串，引号 / 空格 / 中文都不用转义。
+        let script = concat!(
+            "on run argv\n",
+            "set out to {}\n",
+            "repeat with p in argv\n",
+            "set end of out to (POSIX file (p as text))\n",
+            "end repeat\n",
+            "if (count of out) is 1 then\n",
+            "set the clipboard to item 1 of out\n",
+            "else\n",
+            "set the clipboard to out\n",
+            "end if\n",
+            "end run"
+        );
+        let h = fnv1a(&files.join("\n"));
+        *SUPPRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        let mut cmd = Command::new("osascript");
+        cmd.arg("-e").arg(script).arg("--").args(files);
+        match run_capture(cmd, Duration::from_secs(6)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                clear_suppress(h);
+                Err(format!("写文件列表到剪贴板失败（osascript）：{e}"))
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn put_image(png: &[u8]) -> Result<(), String> {
+        // osascript 的 clipboard 只认文件 / 图片对象，不认 stdin 字节：先落一个临时 PNG，读进剪贴板后立刻删。
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("helm-clip-{}-{seq}.png", std::process::id()));
+        std::fs::write(&path, png).map_err(|e| format!("写临时图片失败：{e}"))?;
+        let script = concat!(
+            "on run argv\n",
+            "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)\n",
+            "end run"
+        );
+        let mut cmd = Command::new("osascript");
+        cmd.arg("-e").arg(script).arg("--").arg(&path);
+        let res = run_capture(cmd, Duration::from_secs(8));
+        // osascript 已退出（读完或失败），临时文件不再需要。
+        let _ = std::fs::remove_file(&path);
+        res.map(|_| ())
+            .map_err(|e| format!("写图片到剪贴板失败（osascript）：{e}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_text() -> Option<String> {
+        let out = run_capture(Command::new("pbpaste"), Duration::from_millis(1500)).ok()?;
+        if out.is_empty() {
+            return None;
+        }
+        let s = String::from_utf8(out).ok()?;
+        if s.contains('\0') {
+            return None;
+        }
+        Some(s)
+    }
+
+    // ------------------------------------------------------------ Linux
+
+    #[cfg(target_os = "linux")]
+    fn wayland() -> bool {
+        std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
+    }
+
+    /// 在 PATH 里找一个可执行文件（等价于 command -v，不必为此起一个 shell）。
+    #[cfg(target_os = "linux")]
+    fn which(tool: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(path) = std::env::var_os("PATH") else { return false };
+        std::env::split_paths(&path).any(|dir| {
+            let p = dir.join(tool);
+            match std::fs::metadata(&p) {
+                Ok(m) => m.is_file() && (m.permissions().mode() & 0o111 != 0),
+                Err(_) => false,
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    const NO_TEXT_TOOL: &str = "没找到可用的剪贴板工具（Wayland 请安装 wl-clipboard 的 wl-copy，X11 请安装 xclip 或 xsel）";
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn put_text(text: &str) -> Result<(), String> {
+        let h = fnv1a(text);
+        *SUPPRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        // Wayland 会话优先 wl-copy；X11（或没设 WAYLAND_DISPLAY）优先 xclip、再 xsel。
+        // 优先的不可用或失败就换下一个：XWayland 下 xclip 往往也能用，反过来也成立。
+        let order: &[&str] = if wayland() {
+            &["wl-copy", "xclip", "xsel"]
+        } else {
+            &["xclip", "xsel", "wl-copy"]
+        };
+        let mut errors: Vec<String> = Vec::new();
+        for tool in order {
+            if !which(tool) {
+                continue;
+            }
+            let mut cmd = Command::new(tool);
+            match *tool {
+                "wl-copy" => {}
+                "xclip" => {
+                    cmd.args(["-selection", "clipboard", "-i"]);
+                }
+                _ => {
+                    cmd.args(["--clipboard", "--input"]);
+                }
+            }
+            match feed(cmd, text.as_bytes(), PUT_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                Err(e) => errors.push(format!("{tool}：{e}")),
+            }
+        }
+        clear_suppress(h);
+        if errors.is_empty() {
+            Err(format!("写文本到剪贴板失败：{NO_TEXT_TOOL}"))
+        } else {
+            Err(format!("写文本到剪贴板失败：{}", errors.join("；")))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn put_files(files: &[String]) -> Result<(), String> {
+        let list = uri_list(files);
+        if list.is_empty() {
+            return Err("没有要放进剪贴板的文件".into());
+        }
+        // 只有 wl-copy 能指定 text/uri-list；xclip / xsel 没有等价的标准文件列表格式。
+        if !which("wl-copy") {
+            return Err("当前剪贴板工具不支持复制文件（需要 wl-copy）".into());
+        }
+        // 在 Wayland 上这份 URI 列表本身也是文本，监听读得到；用它的哈希登记跳过，
+        // 免得自己写回文件列表时被轮询当成一次新复制记成文本。
+        let h = fnv1a(&list);
+        *SUPPRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        let mut cmd = Command::new("wl-copy");
+        cmd.args(["--type", "text/uri-list"]);
+        match feed(cmd, list.as_bytes(), PUT_TIMEOUT) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                clear_suppress(h);
+                Err(format!("写文件列表到剪贴板失败（wl-copy）：{e}"))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn put_image(png: &[u8]) -> Result<(), String> {
+        let order: &[&str] = if wayland() {
+            &["wl-copy", "xclip"]
+        } else {
+            &["xclip", "wl-copy"]
+        };
+        let mut errors: Vec<String> = Vec::new();
+        for tool in order {
+            if !which(tool) {
+                continue;
+            }
+            let mut cmd = Command::new(tool);
+            if *tool == "wl-copy" {
+                cmd.args(["--type", "image/png"]);
+            } else {
+                cmd.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
+            }
+            match feed(cmd, png, PUT_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                Err(e) => errors.push(format!("{tool}：{e}")),
+            }
+        }
+        if errors.is_empty() {
+            Err("写图片到剪贴板失败：没找到可用的剪贴板工具（需要 wl-copy 或 xclip）".into())
+        } else {
+            Err(format!("写图片到剪贴板失败：{}", errors.join("；")))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_text() -> Option<String> {
+        // 只取文本：wl-paste 用泛型类型 text 只挑文本 MIME；剪贴板里是图片时它会失败 / 无输出，
+        // 不会把 PNG 字节当文本塞进历史。xclip / xsel 的输出同样要求是合法 UTF-8 且不含 NUL。
+        let order: &[&str] = if wayland() {
+            &["wl-paste", "xclip", "xsel"]
+        } else {
+            &["xclip", "xsel", "wl-paste"]
+        };
+        for tool in order {
+            if !which(tool) {
+                continue;
+            }
+            let mut cmd = Command::new(tool);
+            match *tool {
+                "wl-paste" => {
+                    cmd.args(["--no-newline", "--type", "text"]);
+                }
+                "xclip" => {
+                    cmd.args(["-selection", "clipboard", "-o"]);
+                }
+                _ => {
+                    cmd.args(["--clipboard", "--output"]);
+                }
+            }
+            let Ok(out) = run_capture(cmd, Duration::from_millis(1500)) else { continue };
+            if out.is_empty() {
+                return None;
+            }
+            let text = match String::from_utf8(out) {
+                Ok(s) if !s.contains('\0') => s,
+                _ => continue,
+            };
+            return Some(text);
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ 其它非 Windows 系统
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn read_text() -> Option<String> {
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn put_text(_text: &str) -> Result<(), String> {
+        Err("写剪贴板目前只支持 Windows、macOS 与 Linux".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn put_files(_files: &[String]) -> Result<(), String> {
+        Err("写剪贴板目前只支持 Windows、macOS 与 Linux".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn put_image(_png: &[u8]) -> Result<(), String> {
+        Err("写剪贴板目前只支持 Windows、macOS 与 Linux".into())
+    }
 }
 
 #[cfg(windows)]
 use win::{put_files, put_image, put_text};
+#[cfg(not(windows))]
+use unix::{put_files, put_image, put_text};
 
 /// 给 clipboard.copy 工具用的公开包装（与 copy_back 同一条底层路径）。
 pub fn put_clipboard_text(text: &str) -> Result<(), String> {
@@ -941,5 +1460,69 @@ mod tests {
         assert_eq!(left[0].id, b.id);
         assert_eq!(delete_many(&db, &[]).unwrap(), 0);
         assert_eq!(delete_many(&db, &[a.id]).unwrap(), 0);
+    }
+
+    // ------------------------------------------------------------ 跨平台纯函数（v0.99）
+
+    #[test]
+    fn file_uri_encodes_spaces_and_chinese() {
+        // Linux 的 text/uri-list：中文按 UTF-8 字节百分号编码（大写十六进制），空格 → %20，不能出现裸空格。
+        assert_eq!(
+            path_to_file_uri("/home/用户/季度 报告.txt"),
+            "file:///home/%E7%94%A8%E6%88%B7/%E5%AD%A3%E5%BA%A6%20%E6%8A%A5%E5%91%8A.txt"
+        );
+        // 括号、#、%、& 这些在 URI 里有含义的字符也要编码；路径分隔符 / 保留。
+        assert_eq!(
+            path_to_file_uri("/srv/图 1/2(终).png"),
+            "file:///srv/%E5%9B%BE%201/2%28%E7%BB%88%29.png"
+        );
+        assert_eq!(path_to_file_uri("/tmp/a#b%20c&d.txt"), "file:///tmp/a%23b%2520c%26d.txt");
+        // 本机路径 authority 为空：三个斜杠（file:// + 绝对路径的 /）。
+        assert!(path_to_file_uri("/tmp/plain.txt").starts_with("file:///tmp/"));
+    }
+
+    #[test]
+    fn file_uri_handles_windows_paths_and_passthrough() {
+        // 历史里可能存着 Windows 路径（跨平台同步、便携库）：盘符路径 → file:///C:/…，反斜杠归一。
+        assert_eq!(
+            path_to_file_uri("C:/Users/张三/a b.txt"),
+            "file:///C:/Users/%E5%BC%A0%E4%B8%89/a%20b.txt"
+        );
+        assert_eq!(
+            path_to_file_uri("C:\\Users\\张三\\a b.txt"),
+            "file:///C:/Users/%E5%BC%A0%E4%B8%89/a%20b.txt"
+        );
+        // 已经是 URI 的原样保留（不再二次编码）。
+        assert_eq!(path_to_file_uri("file:///tmp/a%20b.txt"), "file:///tmp/a%20b.txt");
+        // 相对路径补成绝对路径，最终仍是合法的 file:/// URI。
+        let rel = path_to_file_uri("报告 1.txt");
+        assert!(rel.starts_with("file:///"), "{rel}");
+        assert!(rel.ends_with("/%E6%8A%A5%E5%91%8A%201.txt"), "{rel}");
+        assert!(!rel.contains('\\') && !rel.contains(' '), "{rel}");
+    }
+
+    #[test]
+    fn uri_list_is_crlf_terminated_and_skips_empty() {
+        let files = vec![
+            "/tmp/a b.txt".to_string(),
+            String::new(),
+            "/home/用户/图.png".to_string(),
+        ];
+        let list = uri_list(&files);
+        assert_eq!(
+            list,
+            "file:///tmp/a%20b.txt\r\nfile:///home/%E7%94%A8%E6%88%B7/%E5%9B%BE.png\r\n"
+        );
+        // 每行（含最后一行）都以 CRLF 结束；没有裸 LF。
+        for line in list.split("\r\n").filter(|l| !l.is_empty()) {
+            assert!(line.starts_with("file:///"), "{line}");
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+        }
+        assert!(list.ends_with("\r\n"));
+        // 没有可写的路径（空列表 / 只有空串）→ 空串，调用方据此报「没有要放进剪贴板的文件」。
+        assert_eq!(uri_list(&[]), "");
+        assert_eq!(uri_list(&[String::new()]), "");
+        // 单个文件也带 CRLF（RFC 2483 要求行尾）。
+        assert_eq!(uri_list(&["/a".to_string()]), "file:///a\r\n");
     }
 }

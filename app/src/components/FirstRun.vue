@@ -270,7 +270,7 @@ function doneSummary(i: number): string {
 }
 
 const hint = computed(() => {
-  if (step.value === 0) return "Key 进 Windows 凭据管理器，不写明文配置文件。";
+  if (step.value === 0) return "Key 进系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串 / Linux keyutils），不写明文配置文件。";
   if (step.value === 3) return "跳过也不会影响默认值，设置 → 通用 可以重跑引导。";
   return "随时能用右上角「跳过，先用空白」。";
 });

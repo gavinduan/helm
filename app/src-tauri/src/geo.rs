@@ -77,8 +77,23 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::Geo;
-    pub fn locate(_timeout_ms: u64) -> Result<Geo, String> {
-        Err("定位目前只实现了 Windows".into())
+    /// macOS / Linux 没有免权限的系统定位接口（CoreLocation 要授权弹窗、geoip 服务不一定装），
+    /// 退一步用出口 IP 的城市级定位：精度写 5000，前端据此知道只能拿来定城市。
+    pub fn locate(timeout_ms: u64) -> Result<Geo, String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_millis(timeout_ms.max(800)))
+            .build();
+        let resp = agent
+            .get("http://ip-api.com/json/?fields=status,lat,lon,message")
+            .call()
+            .map_err(|e| format!("定位失败：{e}"))?;
+        let v: serde_json::Value = resp.into_json().map_err(|e| format!("定位结果读不出来：{e}"))?;
+        if v.get("status").and_then(|s| s.as_str()) != Some("success") {
+            return Err("系统还没定到位".into());
+        }
+        let lat = v.get("lat").and_then(|x| x.as_f64()).ok_or_else(|| "定位没有结果：缺纬度".to_string())?;
+        let lon = v.get("lon").and_then(|x| x.as_f64()).ok_or_else(|| "定位没有结果：缺经度".to_string())?;
+        Ok(Geo { lat, lon, accuracy: 5000.0 })
     }
 }
 

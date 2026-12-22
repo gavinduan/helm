@@ -1014,7 +1014,7 @@ const mock: Record<string, (a: any) => unknown> = {
   // 浏览器预览里没有 WinRT 定位：给一个固定的杭州坐标，让天气那条路能走通。
   geo_locate: () => ({ lat: 30.2937, lon: 120.1614, accuracy: 1200 }),
   app_info: () => ({
-    version: "0.98.0",
+    version: "0.99.0",
     data_dir: "%APPDATA%\\Helm",
     db_path: "%APPDATA%\\Helm\\app.db",
     portable: false,
@@ -2779,7 +2779,7 @@ const mock: Record<string, (a: any) => unknown> = {
   // 自动更新（v0.85）：浏览器预览没有签名公钥与文件系统，只回一份「没配置清单」的状态。
   update_state: () => ({
     feed: String(mem.settings["mock.update.feed"] || ""),
-    current: "0.98.0",
+    current: "0.99.0",
     latest: "",
     url: "",
     sha256: "",
@@ -2799,7 +2799,7 @@ const mock: Record<string, (a: any) => unknown> = {
     const f = String(mem.settings["mock.update.feed"] || "");
     if (!f) throw "还没配置清单地址——去 设置 → 通用 → 更新 填一个";
     return {
-      feed: f, current: "0.98.0", latest: "0.98.0", url: "", sha256: "",
+      feed: f, current: "0.99.0", latest: "0.99.0", url: "", sha256: "",
       available: false, downloaded: false, path: null, bytes: 0, checked_at: Date.now(),
       note: "已是最新（0.95.0）",
     };
@@ -2823,7 +2823,7 @@ const mock: Record<string, (a: any) => unknown> = {
     if (pass.length < 4) throw "同步口令至少 4 个字符";
     const at = Date.now();
     mem.syncLast = { action: "push", at, bytes: 4096, created_at: at, device: "预览", counts: { notes: 13, todos: 11, events: 9, memory: 0, folders: 0, tags: 0, apps: 0, settings: 40 } };
-    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: at, device: "预览", app_version: "0.98.0", modified_at: at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
+    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: at, device: "预览", app_version: "0.99.0", modified_at: at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
   },
   sync_pull: (a) => {
     const pass = String(a.pass || "");
@@ -2831,7 +2831,7 @@ const mock: Record<string, (a: any) => unknown> = {
     if (!mem.syncLast) throw "同步目录里还没有云端快照——先在有一份数据的机器上点「上传」";
     const at = Date.now();
     mem.syncLast = { ...mem.syncLast, action: "pull", at, safety: "安全快照（预览）" };
-    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: mem.syncLast.created_at, device: "预览", app_version: "0.98.0", modified_at: mem.syncLast.created_at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
+    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: mem.syncLast.created_at, device: "预览", app_version: "0.99.0", modified_at: mem.syncLast.created_at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
   },
   mobile_state: () => {
     const on = mem.settings["mock.mobile.on"] === "1";

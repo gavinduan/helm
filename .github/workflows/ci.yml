@@ -1,6 +1,6 @@
 name: CI
 
-# 每次推到 main 或提 PR：前端类型检查 + 纯函数自测（Linux），Windows / macOS / Linux 三平台 Rust 构建校验。
+# 每次推到 main 或提 PR：前端类型检查 + 纯函数自测（Linux），Windows / macOS / Linux 三平台 Rust 单元测试 + 构建校验。
 on:
   push:
     branches: [main]
@@ -44,8 +44,18 @@ jobs:
         run: npm run selftest
 
   rust-tests:
-    name: Rust 单元测试（Windows）
-    runs-on: windows-latest
+    name: Rust 单元测试 · ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+          - name: Linux
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
@@ -53,10 +63,19 @@ jobs:
         with:
           node-version: 22
 
+      - name: Linux 系统依赖（WebKit2GTK 4.1）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.name }}
           workspaces: app/src-tauri -> target
 
       - name: cargo test --lib

@@ -368,6 +368,12 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_NAME: &str = "Helm";
 
+#[cfg(not(windows))]
+fn exe_path() -> Result<String, String> {
+    let p = std::env::current_exe().map_err(|e| format!("取 exe 路径失败：{e}"))?;
+    Ok(p.display().to_string())
+}
+
 #[cfg(windows)]
 fn exe_path() -> Result<String, String> {
     let p = std::env::current_exe().map_err(|e| format!("取 exe 路径失败：{e}"))?;
@@ -409,14 +415,76 @@ pub fn set_autostart(on: bool) -> Result<bool, String> {
     Ok(autostart_enabled())
 }
 
+/// macOS / Linux 的开机启动：写用户自己的自启动条目，不碰系统级配置、不需要管理员权限。
+/// - macOS：~/Library/LaunchAgents/app.helm.desktop.plist（launchd 登录时 RunAtLoad）。
+/// - Linux：$XDG_CONFIG_HOME/autostart/helm.desktop（XDG Autostart 规范；GNOME/KDE/XFCE 都认）。
+#[cfg(target_os = "macos")]
+const MAC_LAUNCH_AGENT: &str = "app.helm.desktop.plist";
+#[cfg(target_os = "linux")]
+const LINUX_AUTOSTART_FILE: &str = "helm.desktop";
+
 #[cfg(not(windows))]
-pub fn autostart_enabled() -> bool {
-    false
+fn autostart_file() -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "取不到 HOME，没法定位自启动目录".to_string())?;
+        Ok(std::path::PathBuf::from(home).join("Library").join("LaunchAgents").join(MAC_LAUNCH_AGENT))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".config")))
+            .ok_or_else(|| "取不到 HOME / XDG_CONFIG_HOME，没法定位自启动目录".to_string())?;
+        Ok(base.join("autostart").join(LINUX_AUTOSTART_FILE))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+    {
+        Err("开机启动目前只支持 Windows / macOS / Linux".into())
+    }
 }
 
 #[cfg(not(windows))]
-pub fn set_autostart(_on: bool) -> Result<bool, String> {
-    Err("开机启动目前只实现了 Windows".into())
+pub fn autostart_enabled() -> bool {
+    autostart_file().map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(on: bool) -> Result<bool, String> {
+    let file = autostart_file()?;
+    if !on {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("删启动项失败：{e}")),
+        }
+        return Ok(autostart_enabled());
+    }
+    let exe = exe_path()?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建自启动目录失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>app.helm.desktop</string>\n  <key>ProgramArguments</key>\n  <array><string>{}</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>ProcessType</key><string>Interactive</string>\n</dict>\n</plist>\n",
+        xml_escape(&exe)
+    );
+    #[cfg(target_os = "linux")]
+    let body = format!(
+        "[Desktop Entry]\nType=Application\nName=Helm\nComment=Helm 个人 PC 控制中心\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exe.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+    let body = String::new();
+    std::fs::write(&file, body).map_err(|e| format!("写启动项失败：{e}"))?;
+    Ok(autostart_enabled())
+}
+
+#[cfg(not(windows))]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// 在资源管理器里打开某个路径（数据目录 / 导出的文件）。

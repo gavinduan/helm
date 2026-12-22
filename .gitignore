@@ -2,6 +2,8 @@
 node_modules/
 dist/
 src-tauri/target/
+# Tauri 构建时生成的 schema（各平台一份，随构建自动出现）
+app/src-tauri/gen/schemas/
 
 # 本地日志
 *.log

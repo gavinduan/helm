@@ -114,7 +114,23 @@ pub(crate) fn local_offset_ms() -> i64 {
         }
         #[cfg(not(windows))]
         {
-            0
+            // Unix：先用系统时钟取 UTC，再用 libc::localtime_r 把同一时刻换成本地钟点；
+            // 两者之差就是此刻的本地偏移（含夏令时）。Windows 走上面 GetLocalTime - GetSystemTime。
+            let mut now: libc::time_t = 0;
+            let mut local: libc::tm = unsafe { std::mem::zeroed() };
+            let mut utc: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::time(&mut now);
+                libc::localtime_r(&now, &mut local);
+                libc::gmtime_r(&now, &mut utc);
+            }
+            let ms_of = |t: &libc::tm| {
+                days_from_civil(t.tm_year as i64 + 1900, t.tm_mon as i64 + 1, t.tm_mday as i64) * 86_400_000
+                    + (t.tm_hour as i64) * 3_600_000
+                    + (t.tm_min as i64) * 60_000
+                    + (t.tm_sec as i64) * 1000
+            };
+            ms_of(&local) - ms_of(&utc)
         }
     })
 }

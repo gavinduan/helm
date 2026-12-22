@@ -101,16 +101,25 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let scale = main.scale_factor().unwrap_or(1.0).max(0.25);
 
     // 取主窗中心点所在的显示器：用户把 Helm 放哪块屏，就截哪块屏。
-    let mut rect: Option<(i32, i32, i32, i32)> = None;
-    if let (Ok(pos), Ok(sz)) = (main.outer_position(), main.inner_size()) {
-        let cx = pos.x + (sz.width as i32) / 2;
-        let cy = pos.y + (sz.height as i32) / 2;
-        rect = win::monitor_rect_at(cx, cy);
-    }
-    if rect.is_none() {
-        rect = win::monitor_rect_at(0, 0);
-    }
-    let (ox, oy, fw, fh) = rect.ok_or_else(|| "找不到可截取的显示器".to_string())?;
+    #[cfg(windows)]
+    let (ox, oy, fw, fh) = {
+        let mut rect: Option<(i32, i32, i32, i32)> = None;
+        if let (Ok(pos), Ok(sz)) = (main.outer_position(), main.inner_size()) {
+            let cx = pos.x + (sz.width as i32) / 2;
+            let cy = pos.y + (sz.height as i32) / 2;
+            rect = win::monitor_rect_at(cx, cy);
+        }
+        if rect.is_none() {
+            rect = win::monitor_rect_at(0, 0);
+        }
+        rect.ok_or_else(|| "找不到可截取的显示器".to_string())?
+    };
+    // Unix：不区分多显示器，整张主屏抓下来，宽高以 PNG 解码结果为准。
+    #[cfg(not(windows))]
+    let (ox, oy, fw, fh, unix_bgra) = {
+        let _ = &main;
+        win::grab_screen()?
+    };
 
     // 先把桌面上的贴图收起来，别让截图把自己钉过的图又截进去。
     let mut hidden = Vec::new();
@@ -124,7 +133,11 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(90));
     }
 
-    let bgra = match win::grab_bgra(ox, oy, fw, fh) {
+    #[cfg(windows)]
+    let bgra_res: Result<Vec<u8>, String> = win::grab_bgra(ox, oy, fw, fh);
+    #[cfg(not(windows))]
+    let bgra_res: Result<Vec<u8>, String> = Ok(unix_bgra);
+    let bgra = match bgra_res {
         Ok(b) => b,
         Err(e) => {
             for l in &hidden {
@@ -759,18 +772,194 @@ mod win {
 #[cfg(not(windows))]
 mod win {
     use std::path::PathBuf;
+    use std::process::{Command as Proc, Stdio};
+    #[allow(unused_imports)]
+    use crate::db::now_ms;
 
+    fn run(cmd: &str, args: &[&str]) -> Result<std::process::Output, String> {
+        Proc::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| format!("起不了 {cmd}：{e}"))
+    }
+
+    fn which(name: &str) -> bool {
+        Proc::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {name} >/dev/null 2>&1"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Unix 上不区分多显示器：统一返回 None，由 start() 走 grab_screen 取整张主屏。
     pub fn monitor_rect_at(_px: i32, _py: i32) -> Option<(i32, i32, i32, i32)> {
         None
     }
+
+    /// 纯解码：PNG 字节 → (宽, 高, 自上而下 BGRA、alpha 一律 255)。
+    fn decode_png_bgra(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().map_err(|e| format!("解码截图 PNG 失败：{e}"))?;
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+        let info = reader.next_frame(&mut buf).map_err(|e| format!("解码截图 PNG 失败：{e}"))?;
+        let (w, h) = (info.width as usize, info.height as usize);
+        let data = &buf[..info.buffer_size()];
+        let mut out = vec![0u8; w * h * 4];
+        match info.color_type {
+            png::ColorType::Rgba => {
+                for (i, px) in data.chunks_exact(4).enumerate() {
+                    out[i * 4] = px[2];
+                    out[i * 4 + 1] = px[1];
+                    out[i * 4 + 2] = px[0];
+                    out[i * 4 + 3] = 255;
+                }
+            }
+            png::ColorType::Rgb => {
+                for (i, px) in data.chunks_exact(3).enumerate() {
+                    out[i * 4] = px[2];
+                    out[i * 4 + 1] = px[1];
+                    out[i * 4 + 2] = px[0];
+                    out[i * 4 + 3] = 255;
+                }
+            }
+            _ => {
+                // 灰度（EXPAND 后不会再有调色板 / 低位深）：宽高以 16 位展开前的原尺寸为准，逐像素复制。
+                for (i, &g) in data.iter().enumerate().take(w * h) {
+                    out[i * 4] = g;
+                    out[i * 4 + 1] = g;
+                    out[i * 4 + 2] = g;
+                    out[i * 4 + 3] = 255;
+                }
+            }
+        }
+        Ok((info.width as i32, info.height as i32, out))
+    }
+
+    /// 抓整张主屏：返回 (0, 0, 宽, 高, BGRA)。macOS 用 screencapture；Linux 依次试 grim / scrot /
+    /// gnome-screenshot / ImageMagick import / xfce4-screenshooter / spectacle。
+    pub fn grab_screen() -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
+        let tmp = std::env::temp_dir().join(format!("helm-snip-{}.png", now_ms()));
+        let p = tmp.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        {
+            let o = run("screencapture", &["-x", "-t", "png", &p])?;
+            if !o.status.success() || !tmp.exists() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("screencapture 失败（退出码 {}）；需要给 Helm 屏幕录制权限", o.status.code().unwrap_or(-1)));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let wayland = std::env::var("WAYLAND_DISPLAY").ok().map(|s| !s.is_empty()).unwrap_or(false);
+            let mut tries: Vec<(&str, Vec<String>)> = Vec::new();
+            if wayland && which("grim") {
+                tries.push(("grim", vec![p.clone()]));
+            }
+            if !wayland || tries.is_empty() {
+                if which("scrot") {
+                    tries.push(("scrot", vec!["-o".into(), p.clone()]));
+                }
+                if which("gnome-screenshot") {
+                    tries.push(("gnome-screenshot", vec!["-f".into(), p.clone()]));
+                }
+                if which("import") {
+                    tries.push(("import", vec!["-window".into(), "root".into(), p.clone()]));
+                }
+                if which("xfce4-screenshooter") {
+                    tries.push(("xfce4-screenshooter", vec!["-f".into(), "-s".into(), p.clone()]));
+                }
+                if which("spectacle") {
+                    tries.push(("spectacle", vec!["-b".into(), "-n".into(), "-o".into(), p.clone()]));
+                }
+            }
+            if tries.is_empty() {
+                return Err("找不到可用截图工具：装 grim（Wayland）、scrot、gnome-screenshot 或 ImageMagick".into());
+            }
+            let mut errs = Vec::new();
+            let mut ok = false;
+            for (prog, args) in &tries {
+                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                match run(prog, &refs) {
+                    Ok(o) if o.status.success() && tmp.exists() => { ok = true; break; }
+                    Ok(o) => errs.push(format!("{prog} 退出码 {}", o.status.code().unwrap_or(-1))),
+                    Err(e) => errs.push(e),
+                }
+            }
+            if !ok {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("抓屏失败：{}（没有可用的桌面会话时也会这样）", errs.join("，")));
+            }
+        }
+        let res = std::fs::read(&tmp)
+            .map_err(|e| format!("读截图文件失败：{e}"))
+            .and_then(|b| decode_png_bgra(&b));
+        let _ = std::fs::remove_file(&tmp);
+        let (w, h, bgra) = res?;
+        Ok((0, 0, w, h, bgra))
+    }
+
     pub fn grab_bgra(_x: i32, _y: i32, _w: i32, _h: i32) -> Result<Vec<u8>, String> {
-        Err("截图目前只实现了 Windows".into())
+        grab_screen().map(|(_, _, _, _, bgra)| bgra)
     }
+
     pub fn pictures_dir() -> Result<PathBuf, String> {
-        Err("保存截图目前只实现了 Windows".into())
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var("HOME").map_err(|_| "读不到 HOME".to_string())?;
+            return Ok(PathBuf::from(home).join("Pictures"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let home = std::env::var("HOME").map_err(|_| "读不到 HOME".to_string())?;
+            let cfg = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".config"));
+            if let Ok(text) = std::fs::read_to_string(cfg.join("user-dirs.dirs")) {
+                if let Some(dir) = xdg_pictures_from(&text, &home) {
+                    return Ok(PathBuf::from(dir));
+                }
+            }
+            return Ok(PathBuf::from(home).join("Pictures"));
+        }
+        #[allow(unreachable_code)]
+        Err("这个平台没有图片目录".into())
     }
+
+    #[allow(dead_code)]
+    #[cfg(any(target_os = "linux", test))]
+    fn xdg_pictures_from(text: &str, home: &str) -> Option<String> {
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("XDG_PICTURES_DIR=") {
+                let v = rest.trim().trim_matches('"');
+                if v.is_empty() {
+                    return None;
+                }
+                let abs = v.replace("$HOME", home);
+                if abs.starts_with('/') {
+                    return Some(abs);
+                }
+            }
+        }
+        None
+    }
+
     pub fn local_parts() -> (u16, u16, u16, u16, u16, u16, u16) {
-        (1970, 1, 1, 0, 0, 0, 0)
+        unsafe {
+            let secs = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&secs, &mut tm);
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_millis()).unwrap_or(0);
+            (
+                (tm.tm_year + 1900) as u16,
+                (tm.tm_mon + 1) as u16,
+                tm.tm_mday as u16,
+                tm.tm_hour as u16,
+                tm.tm_min as u16,
+                tm.tm_sec as u16,
+                ms as u16,
+            )
+        }
     }
 }
 

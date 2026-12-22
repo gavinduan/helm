@@ -139,6 +139,7 @@ fn is_system(name: &str, cat: Option<&str>) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn start_menu_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     // 逐段 join，不要写 "Microsoft/Windows/..." 这种混合斜杠：
@@ -157,6 +158,29 @@ fn start_menu_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// v0.99：非 Windows 的扫描根目录。
+/// macOS：/Applications、/System/Applications、~/Applications（各自的 Utilities 由 walker 按深度找）。
+/// Linux：按 XDG_DATA_HOME（缺省 ~/.local/share）与 XDG_DATA_DIRS（缺省 /usr/local/share:/usr/share）取
+/// 每个数据目录下的 applications 子目录；去重，不存在的不勉强（walker 读不到就跳过）。
+#[cfg(not(windows))]
+fn start_menu_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = vec![PathBuf::from("/Applications"), PathBuf::from("/System/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                out.push(PathBuf::from(home).join("Applications"));
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        linux_data_dirs().into_iter().map(|d| d.join("applications")).collect()
+    }
+}
+
+#[cfg(windows)]
 fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String, Option<String>, String)>) {
     if depth > 4 {
         return;
@@ -194,9 +218,15 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String, Option<String>,
 /// 扫描并落库。返回这次新增了多少条（UI 用它说「找到 37 个，新增 12」）。
 pub fn scan(db: &Db) -> Result<(i64, i64), String> {
     let mut found = Vec::new();
+    #[cfg(windows)]
     for d in start_menu_dirs() {
         walk(&d, 0, &mut found);
     }
+    // v0.99：macOS 扫 .app 包；Linux 扫 .desktop 入口（见 collect_mac_apps / collect_desktops 的注释）。
+    #[cfg(target_os = "macos")]
+    collect_mac_apps(&start_menu_dirs(), &mut found);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    collect_desktops(&start_menu_dirs(), &mut found);
 
     // 同名去重：开始菜单里同一个应用常有两个账户/两个位置的快捷方式。
     let mut seen = HashSet::new();
@@ -205,6 +235,9 @@ pub fn scan(db: &Db) -> Result<(i64, i64), String> {
     let conn = db.lock()?;
     // 早先扫进来的行带正斜杠（旧路径拼接留下的），它们和现在的新路径是同一个应用，
     // 留着只会让列表里出现两份同名项。删掉，下一轮按新格式重建。
+    // v0.99：这只是 Windows 的历史包袱——Unix 的 target（/Applications/X.app、/usr/share/applications/x.desktop）
+    // 本来就含 '/'，无条件删会把它们全部误删；所以只在 Windows 上清。
+    #[cfg(windows)]
     conn.execute("DELETE FROM apps WHERE target LIKE '%/%'", [])
         .map_err(|e| e.to_string())?;
     let mut added = 0i64;
@@ -390,10 +423,8 @@ pub fn shell_open(target: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
-pub fn shell_open(_target: &str) -> Result<(), String> {
-    Err("速达目前只实现了 Windows".into())
-}
+// 非 Windows 的 shell_open（macOS: open；Linux: gio launch / xdg-open）定义在文件后部的
+// 「非 Windows 支持」区里，与启动信息的纯函数放在一起。
 
 /// 不在开始菜单里的系统自带程序。
 ///
@@ -484,6 +515,8 @@ pub fn launch(db: &Db, id: i64) -> Result<LaunchOut, String> {
 }
 
 /// v0.97：解析出来的目标是不是 ShellExecuteW 能直接当程序打开的文件。
+/// （非 Windows 的 shell_open 不用它；保留函数定义给 Windows 行为与单测。）
+#[allow(dead_code)]
 fn is_launchable_exe(path: &str) -> bool {
     let p = path.trim().trim_matches('"').to_lowercase();
     if p.is_empty() {
@@ -565,7 +598,8 @@ fn target_exe_key(target: &str) -> Option<String> {
 
 #[cfg(not(windows))]
 fn target_exe_keys(target: &str) -> Vec<String> {
-    exe_key_of(target.trim().trim_matches('"')).into_iter().collect()
+    // v0.99：.app / .desktop 先解析出真正的可执行文件，再取文件名（见 unix_target_exe_keys）。
+    unix_target_exe_keys(target)
 }
 
 #[cfg(not(windows))]
@@ -574,6 +608,7 @@ fn target_exe_key(target: &str) -> Option<String> {
     target_exe_keys(target).into_iter().next()
 }
 
+#[cfg(windows)]
 fn exe_key_of(path: &str) -> Option<String> {
     let p = path.trim();
     // URL（https://…/a.exe 这种）不是本地进程，别拿文件名去碰运气。
@@ -582,6 +617,13 @@ fn exe_key_of(path: &str) -> Option<String> {
     }
     let name = Path::new(p).file_name()?.to_string_lossy().to_lowercase();
     if name.ends_with(".exe") { Some(name) } else { None }
+}
+
+/// 非 Windows（macOS / Linux）的「进程可执行文件名（小写）」：不要求 .exe 后缀——
+/// 进程 comm 可以是任意名字（code、firefox、python3…），取 file_name 小写即可。
+#[cfg(not(windows))]
+fn exe_key_of(path: &str) -> Option<String> {
+    unix_exe_key(path)
 }
 
 /// .lnk 解析出来的完整启动信息。
@@ -668,9 +710,12 @@ fn resolve_lnk(path: &str) -> Option<String> {
     resolve_lnk_full(path).map(|t| t.exe)
 }
 
+/// 非 Windows：resolve_lnk_full 就是 launch_spec（.app 读 Info.plist、.desktop 读 Exec、可执行文件取自身）。
+/// Windows 上 .lnk 的 IShellLinkW 完整解析保持不变；名字留着是让 launch_spec 之外的老调用点也能用。
 #[cfg(not(windows))]
-fn resolve_lnk_full(_path: &str) -> Option<LnkTarget> {
-    None
+#[allow(dead_code)]
+fn resolve_lnk_full(path: &str) -> Option<LnkTarget> {
+    launch_spec(path)
 }
 
 
@@ -744,7 +789,10 @@ pub fn peek_running(target: &str) -> Option<String> {
 }
 
 pub const MAX_APP_NAME: usize = 40;
+/// Windows 的白名单扩展名。Unix 的规则不同（.app 目录 / .desktop / 执行位），见 unix_manual_exts。
+#[cfg(windows)]
 const MANUAL_EXT: &[&str] = &["exe", "lnk", "bat", "cmd"];
+#[cfg(windows)]
 const MANUAL_EXT_HINT: &str = ".exe / .lnk / .bat / .cmd";
 
 fn clean_app_name(raw: &str) -> Result<String, String> {
@@ -758,8 +806,9 @@ fn clean_app_name(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// 规范化用户给的路径：去首尾空白与包裹的引号，正斜杠统一成反斜杠。
+/// 规范化用户给的路径：去首尾空白与包裹的引号；Windows 上正斜杠统一成反斜杠。
 /// 只做格式整理，不改大小写、不解析 ..
+/// v0.99：Unix 的路径分隔符本来就是 '/'，不能做反斜杠替换（否则 /Applications/X.app 会被弄坏）。
 fn tidy_target(raw: &str) -> String {
     let t = raw.trim();
     let t = t
@@ -767,10 +816,18 @@ fn tidy_target(raw: &str) -> String {
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(t)
         .trim();
-    t.replace('/', "\\")
+    #[cfg(windows)]
+    {
+        t.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        t.to_string()
+    }
 }
 
-/// 手动登记用的路径校验：绝对路径、只收 .exe / .lnk / .bat / .cmd、必须是已存在的文件。
+/// 手动登记用的路径校验（Windows）：绝对路径、只收 .exe / .lnk / .bat / .cmd、必须是已存在的文件。
+#[cfg(windows)]
 fn validate_manual_target(target: &str) -> Result<(), String> {
     let p = Path::new(target);
     if !p.is_absolute() {
@@ -793,6 +850,15 @@ fn validate_manual_target(target: &str) -> Result<(), String> {
         return Err(format!("这不是一个文件：{target}"));
     }
     Ok(())
+}
+
+/// 手动登记用的路径校验（Unix，v0.99）：绝对路径、必须存在；macOS 收 .app 包（目录）与 .sh / 任意可执行位文件，
+/// Linux 收 .desktop 与任意可执行位文件；普通目录（macOS 非 .app）与没有执行位的普通文件不收。
+/// 规则本体是纯函数 validate_unix_manual_target（Windows 单测也能覆盖）。
+#[cfg(not(windows))]
+fn validate_manual_target(target: &str) -> Result<(), String> {
+    let executable = is_executable_file(Path::new(target));
+    validate_unix_manual_target(target, unix_platform(), executable)
 }
 
 /// 手动添加（v0.59）：登记一个开始菜单扫不到的绿色软件 / 快捷方式。
@@ -1017,6 +1083,1091 @@ pub fn set_hidden(db: &Db, id: i64, hidden: bool) -> Result<App, String> {
 pub fn set_pinned(db: &Db, id: i64, pinned: bool) -> Result<App, String> {
     customize(db, id, &AppCustomize { alias: None, pinned: Some(pinned), hidden: None })
 }
+
+
+// -------------------------------------------------------------------------------------------
+// 非 Windows（macOS / Linux）的速达支持：扫描 .app / .desktop、解析启动信息、进程名归一。
+//
+// 下面的纯函数（解析 .desktop、读 Info.plist 文本、拼 .app 的启动信息、候选路径）一律不按平台 cfg 掉：
+// Windows 上的 `cargo test --lib apps::` 也能用临时目录造假的 .app / .desktop 验证它们。
+// 只有「调哪个系统程序」（open / xdg-open / sips / rsvg-convert）才按 cfg 分支。
+// -------------------------------------------------------------------------------------------
+
+/// 扫出来的一条：名字、启动目标（.lnk / .app / .desktop 的绝对路径）、分类、kind。
+#[allow(dead_code)]
+type FoundApp = (String, String, Option<String>, String);
+
+/// macOS：/System/Applications 与 /System/Library 下的是系统自带应用，kind 记 system 排在后面；
+/// 其余（/Applications、~/Applications 里用户装的）记 lnk。
+/// 用词法规整后再比（消掉 ".."、多余斜杠），判定本身不依赖磁盘；Windows 单测传入 /System/... 写法也同样成立。
+#[allow(dead_code)]
+fn mac_app_is_system(app_path: &Path) -> bool {
+    normalize_lexical_path(app_path).starts_with("/System/")
+}
+
+/// macOS 扫描（纯逻辑，读给定的 roots）：找 *.app 包（目录），取 stem 为名，target 是 .app 的绝对路径。
+/// 最多往下钻 3 层目录；遇到 .app 就当应用包，不再往里钻。
+/// category 取父目录名，但父目录是 Applications 时不分类（None）。
+#[allow(dead_code)]
+fn collect_mac_apps(roots: &[PathBuf], out: &mut Vec<FoundApp>) {
+    fn visit(dir: &Path, depth: usize, out: &mut Vec<FoundApp>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort(); // 顺序稳定：同名去重时先扫到的优先
+        for p in entries {
+            if !p.is_dir() {
+                continue;
+            }
+            let is_app = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("app"));
+            if is_app {
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+                let name = stem.trim();
+                if name.is_empty() || boring(name) {
+                    continue;
+                }
+                let cat = p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.eq_ignore_ascii_case("Applications"))
+                    .map(|s| s.to_string());
+                let kind = if mac_app_is_system(&p) { "system" } else { "lnk" };
+                out.push((name.to_string(), p.display().to_string(), cat, kind.to_string()));
+                continue;
+            }
+            // 普通目录（示例：/Applications/Utilities、/Applications/某厂商目录）：继续往下找，但深度封顶。
+            if depth < 3 {
+                visit(&p, depth + 1, out);
+            }
+        }
+    }
+    for r in roots {
+        visit(r, 0, out);
+    }
+}
+
+/// Linux 的 kind 简化判据：target 在 /usr/share 或 /usr/local/share 下，
+/// 或 Categories 里有 Utility / System / Settings → system（排后面）；其余（~/.local、/opt 等）→ lnk。
+/// 分发包装的 .desktop 几乎都在 /usr/share/applications 下，所以主体会落到 system 组；排序只影响
+/// 「常用/置顶/用过次数」之后的首次展示顺序。
+fn linux_entry_is_system(desktop_path: &Path, categories: &[String]) -> bool {
+    let s = normalize_lexical_path(desktop_path);
+    let under_system_share = s.starts_with("/usr/share/") || s.starts_with("/usr/local/share/");
+    let system_category = categories
+        .iter()
+        .any(|c| matches!(c.as_str(), "Utility" | "System" | "Settings"));
+    under_system_share || system_category
+}
+
+/// 纯函数：按词法把路径里的 "." 与 ".." 消掉（不碰文件系统、不解析符号链接）。
+/// 只用于「在不在某个系统目录下」的前缀判断：/usr/share/applications/../home/a.desktop 归一成 /usr/share/home/a.desktop 再判。
+/// Windows 上以 / 开头的写法照常处理（分隔符同时认 / 与 \）。结果用 / 连接。
+#[allow(dead_code)]
+fn normalize_lexical_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let absolute = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split(|c| c == '/' || c == '\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                // 绝对路径的 .. 顶到根就停；相对路径的 .. 保留（不能凭空消掉）。
+                if matches!(parts.last(), Some(&last) if last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    let body = parts.join("/");
+    if absolute {
+        format!("/{body}")
+    } else if body.is_empty() {
+        ".".to_string()
+    } else {
+        body
+    }
+}
+
+/// Linux 扫描（纯逻辑，读给定的 roots）：找 *.desktop（子目录最多递归 2 层）。
+/// target 是 .desktop 文件的绝对路径（身份键）；名字、跳过规则都走 parse_desktop_entry。
+/// category 取 Categories 的第一项，没有则 None。
+#[allow(dead_code)]
+fn collect_desktops(roots: &[PathBuf], out: &mut Vec<FoundApp>) {
+    fn visit(dir: &Path, depth: usize, out: &mut Vec<FoundApp>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                if depth < 2 {
+                    visit(&p, depth + 1, out);
+                }
+                continue;
+            }
+            let is_desktop = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("desktop"));
+            if !is_desktop {
+                continue;
+            }
+            let Some(entry) = desktop_entry_at(&p) else { continue };
+            let name = entry.name.trim();
+            // 名字过滤与 Windows 扫描同一套 boring 规则；名字为空或命中则跳过。
+            if name.is_empty() || boring(name) {
+                continue;
+            }
+            let cat = entry.categories.first().cloned();
+            let kind = if linux_entry_is_system(&p, &entry.categories) { "system" } else { "lnk" };
+            out.push((name.to_string(), p.display().to_string(), cat, kind.to_string()));
+        }
+    }
+    for r in roots {
+        visit(r, 0, out);
+    }
+}
+
+/// 非 Windows 的完整启动信息。比 LnkTarget 多带 argv 向量和 Terminal 标记：
+/// Linux 的 .desktop 靠它们决定怎么起进程（Terminal=true 要在终端里跑）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchInfo {
+    /// argv[0]：macOS = .app/Contents/MacOS/<CFBundleExecutable>；Linux = Exec 的程序（裸命令名已按 PATH 解析）；
+    /// 手动添加的普通可执行文件 / 脚本就是它自己的绝对路径。
+    pub program: String,
+    /// argv[1..]：已去掉 %f %F %u %U %i %c %k 等字段码。
+    pub args: Vec<String>,
+    /// 工作目录：Linux 取 .desktop 的 Path=（没有就是空串）；macOS 取 Contents/MacOS。
+    pub dir: String,
+    /// Linux .desktop 的 Terminal=true（macOS 恒为 false）。
+    pub terminal: bool,
+    /// 图标信息：Linux 是 .desktop 的 Icon= 原值；macOS 是实际存在的 .icns 路径（没有则 None）。
+    pub icon: Option<String>,
+}
+
+/// .desktop 的 [Desktop Entry] 段解析结果（纯数据）。
+/// 只有在 Hidden / NoDisplay / Type / Exec / Name 都合格时 parse_desktop_entry 才会给出值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DesktopEntry {
+    /// 显示名：Name[zh_CN] 优先，其次 Name。
+    pub(crate) name: String,
+    /// Exec 拆好的 argv：argv[0] 是程序（可能仍是裸命令名），其余是参数（字段码已去）。
+    pub(crate) argv: Vec<String>,
+    /// Icon= 原值（可能是主题图标名，也可能是绝对路径）。
+    pub(crate) icon: Option<String>,
+    /// Path= 工作目录（没有则空串）。
+    pub(crate) dir: String,
+    pub(crate) terminal: bool,
+    /// Categories= 按 ';' 拆出的非空项，保持原顺序。
+    pub(crate) categories: Vec<String>,
+}
+
+/// .desktop 字符串值的转义：\s 空格、\n 换行、\t 制表、\r 回车、\\ 反斜杠。
+fn unescape_desktop(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// 去掉 Exec 参数里的字段码：%f %F %u %U %i %c %k %d %D %n %N %v %m %V %o 都直接删；%% 还原成字面 %。
+/// （%i 在规范里会展开成两个参数；这里按「去占位符」的简化口径直接去掉。）
+fn strip_field_codes(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut chars = arg.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('%') => {
+                chars.next();
+                out.push('%');
+            }
+            Some(n) if n.is_ascii_alphabetic() => {
+                chars.next();
+            }
+            _ => out.push('%'),
+        }
+    }
+    out
+}
+
+/// 按 .desktop 的 Exec 规则拆 argv：支持单/双引号、引号外与双引号内的反斜杠转义；
+/// 拆完再去掉字段码并丢弃空参数。
+fn split_exec_args(exec: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    // 双引号内只把 \" \` \$ \\ 当转义；其余反斜杠原样保留。
+                    match chars.peek().copied() {
+                        Some(n @ ('"' | '`' | '$' | '\\')) => {
+                            cur.push(n);
+                            chars.next();
+                        }
+                        _ => cur.push('\\'),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                        has_token = true;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    has_token = true;
+                } else if c.is_whitespace() {
+                    if has_token {
+                        raw.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                } else {
+                    cur.push(c);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        raw.push(cur);
+    }
+    raw.iter()
+        .map(|a| strip_field_codes(a))
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
+/// 去掉 `Exec=env VAR=x /usr/bin/app` 这种前缀（Ubuntu 的桌面集成常用它套一层环境变量）。
+/// 先删掉 env 本身，再删掉紧随其后的 KEY=VALUE（以及 -i / --）。
+fn strip_env_wrapper(mut argv: Vec<String>) -> Vec<String> {
+    loop {
+        let Some(first) = argv.first() else { break };
+        if first != "env" && !first.ends_with("/env") {
+            break;
+        }
+        argv.remove(0);
+        while let Some(next) = argv.first() {
+            let is_assignment = next.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && !k.chars().next().unwrap().is_ascii_digit()
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if is_assignment || next == "-i" || next == "--" {
+                argv.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+    argv
+}
+
+/// 解析 .desktop 文本里的 [Desktop Entry] 段（纯函数）。跳过规则：
+/// Hidden=true / NoDisplay=true / Type!=Application / 没有 Exec / 名字为空。
+/// Name 优先 Name[zh_CN]，没有或为空时退到 Name。
+/// 其它段（[Desktop Action xxx] 右键菜单动作）里的键不参与主入口解析。
+#[allow(dead_code)]
+pub(crate) fn parse_desktop_entry(text: &str) -> Option<DesktopEntry> {
+    let mut in_entry = false;
+    let mut name: Option<String> = None;
+    let mut name_zh: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut icon: Option<String> = None;
+    let mut workdir: Option<String> = None;
+    let mut terminal = false;
+    let mut hidden = false;
+    let mut no_display = false;
+    let mut entry_type = String::new();
+    let mut categories: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Name" => name = Some(unescape_desktop(value)),
+            "Name[zh_CN]" => name_zh = Some(unescape_desktop(value)),
+            // Exec 的引号与反斜杠交给 split_exec_args，这里不做字符串转义。
+            "Exec" => exec = Some(value.to_string()),
+            "Icon" => icon = Some(unescape_desktop(value)),
+            "Path" => workdir = Some(unescape_desktop(value)),
+            "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
+            "Type" => entry_type = value.to_string(),
+            "Categories" => {
+                categories = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    if hidden || no_display || entry_type != "Application" {
+        return None;
+    }
+    let argv = strip_env_wrapper(split_exec_args(exec.as_deref()?));
+    if argv.is_empty() {
+        return None;
+    }
+    let display = match name_zh {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => name.unwrap_or_default().trim().to_string(),
+    };
+    if display.is_empty() {
+        return None;
+    }
+    Some(DesktopEntry {
+        name: display,
+        argv,
+        icon: icon.filter(|s| !s.trim().is_empty()),
+        dir: workdir.unwrap_or_default(),
+        terminal,
+        categories,
+    })
+}
+
+/// 读一个 .desktop 文件并解析（不是 UTF-8 的字节按替换字符处理，不 panic）。
+#[allow(dead_code)]
+fn desktop_entry_at(path: &Path) -> Option<DesktopEntry> {
+    let bytes = std::fs::read(path).ok()?;
+    parse_desktop_entry(&String::from_utf8_lossy(&bytes))
+}
+
+/// 给 icons 模块用：读 .desktop 的 Icon= 原值（只读 [Desktop Entry] 段）。
+#[allow(dead_code)]
+pub(crate) fn desktop_icon_value(path: &Path) -> Option<String> {
+    desktop_entry_at(path)?.icon
+}
+
+/// 解 XML 实体：&amp; &lt; &gt; &quot; &apos; 以及数字引用 &#65; / &#x41;。认不出的实体原样保留。
+fn decode_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp + 1..];
+        let decoded = tail.find(';').and_then(|semi| {
+            let ent = &tail[..semi];
+            let ch = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            ch.map(|ch| (ch, semi))
+        });
+        match decoded {
+            Some((ch, semi)) => {
+                out.push(ch);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 从 XML plist 文本里取某个字符串键（<key>K</key> 后跟 <string>V</string>）。
+/// 只认字符串型值；二进制 plist 或值不是字符串时返回 None，由调用方回退。
+fn plist_string(text: &str, key: &str) -> Option<String> {
+    let mut rest = text;
+    let mut pending: Option<&str> = None;
+    while let Some(lt) = rest.find('<') {
+        let after = &rest[lt..];
+        if let Some(c) = after.strip_prefix("<!--") {
+            // 注释：整段跳过
+            let e = c.find("-->")?;
+            rest = &c[e + 3..];
+            continue;
+        }
+        let gt = after.find('>')?;
+        let tag = &after[1..gt];
+        let tail = &after[gt + 1..];
+        if tag == "key" {
+            let e = tail.find("</key>")?;
+            pending = Some(tail[..e].trim());
+            rest = &tail[e + 6..];
+        } else if tag == "string" {
+            let e = tail.find("</string>")?;
+            if pending == Some(key) {
+                return Some(decode_xml_entities(tail[..e].trim()));
+            }
+            pending = None;
+            rest = &tail[e + 9..];
+        } else {
+            // 其它类型（true/false/integer/dict/array/data…）：上一个键的值不是字符串。
+            // 声明（<?…?>）与 DOCTYPE（<!…>）不改 pending。
+            if !tag.starts_with('!') && !tag.starts_with('?') {
+                pending = None;
+            }
+            rest = tail;
+        }
+    }
+    None
+}
+
+/// Info.plist 文本 → Contents/Resources 下的图标文件名。
+/// CFBundleIconFile 缺省或为空用 AppIcon；没带 .icns 后缀时补上；只取文件名部分（防 ../ 之类）。
+fn macos_icon_filename(plist_text: &str) -> String {
+    let raw = plist_string(plist_text, "CFBundleIconFile").unwrap_or_default();
+    let raw = raw.trim().trim_matches('"');
+    let base = raw.rsplit('/').next().unwrap_or("").trim();
+    let base = if base.is_empty() || base == "." || base == ".." { "AppIcon" } else { base };
+    if base.to_lowercase().ends_with(".icns") {
+        base.to_string()
+    } else {
+        format!("{base}.icns")
+    }
+}
+
+/// .app 的图标候选：Contents/Resources/<CFBundleIconFile>.icns（缺省 AppIcon.icns）排第一，
+/// 其后是 Resources 里其余 *.icns（按名字排序，保证稳定）。存在与否由调用方判断。
+#[allow(dead_code)]
+fn macos_icon_candidates_for(app_dir: &Path) -> Vec<PathBuf> {
+    let resources = app_dir.join("Contents").join("Resources");
+    let plist = std::fs::read(app_dir.join("Contents").join("Info.plist"))
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    let mut out: Vec<PathBuf> = vec![resources.join(macos_icon_filename(&plist))];
+    if let Ok(rd) = std::fs::read_dir(&resources) {
+        let mut extra: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.to_lowercase().ends_with(".icns"))
+            .collect();
+        extra.sort();
+        for n in extra {
+            let p = resources.join(n);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// 给 icons 模块用：与启动信息共用同一份图标候选顺序，不在两处各写一遍。
+#[allow(dead_code)]
+pub(crate) fn macos_app_icon_candidates(app_dir: &Path) -> Vec<PathBuf> {
+    macos_icon_candidates_for(app_dir)
+}
+
+/// 回退猜主程序：恰好只有一个可执行候选才用它；没有可执行位但恰好只有一个普通文件时也用它；
+/// 其余（0 个或多个）不猜，返回 None。
+#[allow(dead_code)]
+fn pick_sole_executable(execs: &[String], files: &[String]) -> Option<String> {
+    if execs.len() == 1 {
+        return Some(execs[0].clone());
+    }
+    if execs.is_empty() && files.len() == 1 {
+        return Some(files[0].clone());
+    }
+    None
+}
+
+/// 列出 Contents/MacOS 里的普通文件，挑出可执行位（Unix）的那些，交给 pick_sole_executable。
+#[allow(dead_code)]
+fn macos_exec_fallback(macos_dir: &Path) -> Option<String> {
+    let rd = std::fs::read_dir(macos_dir).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    let mut execs: Vec<String> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if is_executable_file(&p) {
+            execs.push(name.clone());
+        }
+        names.push(name);
+    }
+    pick_sole_executable(&execs, &names)
+}
+
+/// 给定 .app 包：先读 Contents/Info.plist 的 CFBundleExecutable（且 Contents/MacOS/<它> 确实存在）；
+/// 读不到（二进制 plist / 缺键 / 文件不在）才退到 Contents/MacOS 的唯一可执行候选。
+/// 返回的是 MacOS 目录下的可执行文件名（不是完整路径）。
+#[allow(dead_code)]
+fn macos_bundle_executable(app_dir: &Path) -> Option<String> {
+    let contents = app_dir.join("Contents");
+    let macos = contents.join("MacOS");
+    if let Ok(bytes) = std::fs::read(contents.join("Info.plist")) {
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(name) = plist_string(&text, "CFBundleExecutable") {
+            let name = name.trim();
+            if !name.is_empty()
+                && !name.contains('/')
+                && name != "."
+                && name != ".."
+                && macos.join(name).is_file()
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    macos_exec_fallback(&macos)
+}
+
+/// 读一个 .app 包，算出它的主可执行文件 / 工作目录 / 图标。只读这个目录本身，不依赖真实 macOS，
+/// 所以 Windows 上的单测也能用临时目录造一个假 .app 来验证。
+#[allow(dead_code)]
+fn macos_app_launch_info(app_dir: &Path) -> Option<LaunchInfo> {
+    let contents = app_dir.join("Contents");
+    let exe_name = macos_bundle_executable(app_dir)?;
+    let macos = contents.join("MacOS");
+    let exe = macos.join(exe_name);
+    if !exe.is_file() {
+        return None;
+    }
+    let icon = macos_icon_candidates_for(app_dir).into_iter().find(|p| p.is_file());
+    Some(LaunchInfo {
+        program: exe.display().to_string(),
+        args: Vec::new(),
+        dir: macos.display().to_string(),
+        terminal: false,
+        icon: icon.map(|p| p.display().to_string()),
+    })
+}
+
+/// 可执行的普通文件：存在、是文件；Unix 上还要求权限位有执行位（0o111 任一）。
+/// 非 Unix 上只给 Windows 测试用（没有执行位概念，是普通文件即算）。
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 在给定的 PATH 值里按目录顺序找裸命令名（与 which 的朴素做法一致：只认可执行普通文件）。
+/// 命令名带路径分隔符（含 '/' 或 '\\'）或为空时不找，返回 None。
+#[allow(dead_code)]
+fn find_in_path_in(cmd: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    if cmd.is_empty() || cmd.contains('/') || cmd.contains('\\') {
+        return None;
+    }
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(cmd);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// which：裸命令名在当前 PATH 里找；已经带路径的（含 '/' 或 '\\'）原样保留；
+/// 找不到时保留裸命令名（进程名仍然可以拿它去匹配）。
+#[allow(dead_code)]
+fn resolve_program_in(program: &str, path_var: Option<&std::ffi::OsStr>) -> String {
+    if program.contains('/') || program.contains('\\') {
+        return program.to_string();
+    }
+    let Some(pv) = path_var else { return program.to_string() };
+    match find_in_path_in(program, pv) {
+        Some(p) => p.display().to_string(),
+        None => program.to_string(),
+    }
+}
+
+/// 同 resolve_program_in，PATH 取当前进程环境。只在真正读 .desktop 的 Unix 运行期用到。
+#[allow(dead_code)]
+fn resolve_program(program: &str) -> String {
+    let pv = std::env::var_os("PATH");
+    resolve_program_in(program, pv.as_deref())
+}
+
+/// 把 argv[1..] 拼回一条可读的参数串：含空白 / 引号 / 反斜杠的参数用双引号包起来并转义。
+/// （Windows 的 LnkTarget.args 就是一条字符串；Unix 要精确 argv 时请用 LaunchInfo。）
+fn join_exec_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\') {
+                let mut s = String::with_capacity(a.len() + 2);
+                s.push('"');
+                for ch in a.chars() {
+                    if ch == '"' || ch == '\\' {
+                        s.push('\\');
+                    }
+                    s.push(ch);
+                }
+                s.push('"');
+                s
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 读一个 .desktop：Exec 的程序按 PATH 解析（裸命令名 → 绝对路径，找不到保留原名），
+/// 参数向量、工作目录（Path=）、Terminal、Icon 一并带上。解析失败 / 被隐藏返回 None。
+#[allow(dead_code)]
+fn linux_desktop_launch_info(desktop_path: &Path) -> Option<LaunchInfo> {
+    let entry = desktop_entry_at(desktop_path)?;
+    let (program, rest) = entry.argv.split_first()?;
+    Some(LaunchInfo {
+        program: resolve_program(program),
+        args: rest.to_vec(),
+        dir: entry.dir.clone(),
+        terminal: entry.terminal,
+        icon: entry.icon.clone(),
+    })
+}
+
+/// 非 Windows 的启动信息（不按编译平台 cfg 掉：Windows 上的单测也走同一条纯逻辑）。
+/// .app → Info.plist / Contents/MacOS；.desktop → Exec；普通可执行文件 / 脚本 → 它自己。
+#[allow(dead_code)]
+fn unix_launch_info(target: &str) -> Option<LaunchInfo> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let p = Path::new(t);
+    let lower = t.to_lowercase();
+    if lower.ends_with(".app") {
+        return macos_app_launch_info(p);
+    }
+    if lower.ends_with(".desktop") {
+        return linux_desktop_launch_info(p);
+    }
+    if p.is_file() {
+        return Some(LaunchInfo {
+            program: t.to_string(),
+            args: Vec::new(),
+            dir: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
+            terminal: false,
+            icon: None,
+        });
+    }
+    None
+}
+
+/// Unix 口径的进程名：取 file_name 小写（任何名字都收：app、desktop 解析出的可执行名、脚本名……）。
+/// URL 不是本地进程（与 Windows 的 exe_key_of 同规则），空串 / 以 / 结尾没有文件名 → None。
+#[allow(dead_code)]
+fn unix_exe_key(path: &str) -> Option<String> {
+    let p = path.trim().trim_matches('"');
+    if p.is_empty() || p.contains("://") {
+        return None;
+    }
+    let name = Path::new(p).file_name()?.to_string_lossy().to_lowercase();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// 非 Windows 的「目标 → 进程名候选」：.app / .desktop 先经启动信息解析拿到真正的可执行文件，
+/// 再取它的 file_name 小写；其余目标（可执行文件、.sh）直接取 file_name 小写。
+/// 解析不出来时退回目标自身的文件名（一般不会命中任何进程名，不误伤正在运行的其它程序）。
+#[allow(dead_code)]
+fn unix_target_exe_keys(target: &str) -> Vec<String> {
+    let t = target.trim().trim_matches('"');
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let lower = t.to_lowercase();
+    if lower.ends_with(".app") || lower.ends_with(".desktop") {
+        if let Some(info) = unix_launch_info(t) {
+            if let Some(k) = unix_exe_key(&info.program) {
+                return vec![k];
+            }
+        }
+    }
+    unix_exe_key(t).into_iter().collect()
+}
+
+/// 非 Windows 的完整启动信息（macOS / Linux 通用）：调用方要拿参数向量、Terminal、图标值时用它。
+/// 返回 None = 路径不存在或解析不出来。
+#[allow(dead_code)]
+pub fn launch_info(target: &str) -> Option<LaunchInfo> {
+    unix_launch_info(target)
+}
+
+/// 用 argv 直接起程序（不经过 open / xdg-open）的命令构造（纯函数）：
+/// - 普通程序 / 脚本：argv 原样；
+/// - Terminal=true（Linux .desktop）：x-terminal-emulator -e <argv...>；
+///   有些终端（gnome-terminal、konsole、xfce4-terminal）的 -e 只收一个字符串，所以再做一次 shell 转义拼成单参数。
+///   找不到 x-terminal-emulator 时退 $TERMINAL，再退 xterm。
+#[allow(dead_code)]
+fn terminal_argv(program: &str, args: &[String], terminal: bool) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(program.to_string());
+    argv.extend(args.iter().cloned());
+    if !terminal {
+        return argv;
+    }
+    let term = ["x-terminal-emulator", "xterm"]
+        .iter()
+        .find(|t| find_on_path(t))
+        .map(|t| t.to_string())
+        .or_else(|| std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty()))
+        .unwrap_or_else(|| "xterm".to_string());
+    let mut out = vec![term, "-e".to_string()];
+    out.push(join_exec_args(&argv));
+    out
+}
+
+/// 精确 argv 的拉起（不经过 desktop 的 .desktop，不经 open/xdg-open）：macOS 直接起 .app 内的可执行文件，
+/// 并把它放在正确的工作目录；Linux 起 Exec 的程序（Terminal=true 套终端）。
+/// launch() 目前走 shell_open（open / gio launch / xdg-open），这个函数留给调用方需要精确参数时用。
+#[allow(dead_code)]
+pub fn launch_info_spawn(info: &LaunchInfo) -> Result<(), String> {
+    if info.program.trim().is_empty() {
+        return Err("没有可执行的程序路径".into());
+    }
+    let dir = if info.dir.is_empty() { None } else { Some(info.dir.as_str()) };
+    if info.terminal {
+        let argv = terminal_argv(&info.program, &info.args, true);
+        let (prog, rest) = argv.split_first().ok_or_else(|| "没有可执行的程序路径".to_string())?;
+        return spawn_detached(prog, rest, dir);
+    }
+    spawn_detached(&info.program, &info.args, dir)
+}
+
+/// 启动信息解析（与 Windows 的 resolve_lnk_full 同一形状）：
+/// Windows：.lnk 走 IShellLinkW；其余本地目标（exe 等）直接当可执行文件、参数为空。
+/// macOS：.app → Contents/MacOS/<CFBundleExecutable>；Linux：.desktop → Exec 的程序（裸命令名经 PATH 解析）。
+/// Unix 的 args 是带引号转义的参数串；需要精确 argv / Terminal 请用 launch_info。
+#[allow(dead_code)]
+pub fn launch_spec(target: &str) -> Option<LnkTarget> {
+    #[cfg(windows)]
+    {
+        let t = target.trim().trim_matches('"');
+        if t.is_empty() {
+            return None;
+        }
+        if t.to_lowercase().ends_with(".lnk") {
+            return resolve_lnk_full(t);
+        }
+        Some(LnkTarget { exe: t.to_string(), args: String::new(), dir: String::new() })
+    }
+    #[cfg(not(windows))]
+    {
+        let info = unix_launch_info(target)?;
+        Some(LnkTarget { exe: info.program, args: join_exec_args(&info.args), dir: info.dir })
+    }
+}
+
+
+/// 在 PATH 里找裸命令名（只要布尔值：Linux 判断有没有 gio 用）。纯函数 find_in_path_in 做实际查找。
+#[allow(dead_code)]
+fn find_on_path(cmd: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|pv| find_in_path_in(cmd, &pv).is_some())
+}
+
+#[allow(dead_code)]
+/// 不阻塞地起一个外部程序：stdin/stdout/stderr 全接空，不等它结束。
+/// 只做 spawn（拿不到退出码是预期：open / xdg-open / gio launch 会把请求转交给桌面会话后立刻返回）。
+/// spawn 成功就往返回 Ok；spawn 失败（命令不在 PATH、没有权限、工作目录不存在）给中文 Err。
+fn spawn_detached(program: &str, args: &[String], dir: Option<&str>) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(d) = dir {
+        if !d.is_empty() {
+            cmd.current_dir(d);
+        }
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("找不到系统程序 {program}（请确认它已安装并在 PATH 里）")
+        } else {
+            format!("运行 {program} 失败：{e}")
+        }
+    })
+}
+
+/// 决定用哪个系统程序打开目标（纯决策，不真正起进程；Windows 单测也能覆盖 macOS / Linux 两条规则）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum OpenPlatform {
+    Macos,
+    Linux,
+}
+
+/// 返回 (程序, 参数, 工作目录)。
+/// - 手动添加的可执行文件 / .sh 脚本（有可执行位的普通文件，且不是 .app / .desktop）：直接执行它自己——
+///   `open` / `xdg-open` 会把脚本交给编辑器打开，不是「启动」。
+/// - macOS：`open -- <path>`，.app 包与普通文件 / 目录都走它。`--` 防止以 - 开头的名字被当成选项。
+/// - Linux：.desktop 用 `gio launch <path>`（按桌面规范解析 Exec / Path / Terminal，真正启动该应用；
+///   xdg-open 对 .desktop 在不少桌面环境只是文本打开）——没有 gio 才退 `xdg-open`；
+///   其它（目录、文件）`xdg-open <path>`。
+#[allow(dead_code)]
+fn open_command_for(platform: OpenPlatform, target: &str, has_gio: bool) -> Result<(String, Vec<String>, Option<String>), String> {
+    let executable = is_executable_file(Path::new(target.trim()));
+    open_command_decide(platform, target, has_gio, executable)
+}
+
+/// open_command_for 的纯决策部分：要不要「直接执行它自己」由调用方按执行位算好传进来（executable）。
+/// 这样判定规则不依赖宿主文件系统（Windows 单测没有 Unix 执行位，也能验证两条平台的全部选择）。
+#[allow(dead_code)]
+fn open_command_decide(platform: OpenPlatform, target: &str, has_gio: bool, executable: bool) -> Result<(String, Vec<String>, Option<String>), String> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Err("没有可打开的路径".into());
+    }
+    let lower = t.to_lowercase();
+    // .desktop / .app 的目录包本身不是「直接执行的二进制」；普通可执行文件 / 脚本（有执行位）才直接起自己。
+    // macOS 上手动登记的可执行文件 / .sh 也走这一条：open 会把脚本交给编辑器打开，不是「启动」。
+    if executable {
+        let dir = Path::new(t).parent().map(|d| d.display().to_string()).unwrap_or_default();
+        return Ok((t.to_string(), Vec::new(), Some(dir)));
+    }
+    match platform {
+        OpenPlatform::Macos => Ok(("open".to_string(), vec!["--".to_string(), t.to_string()], None)),
+        OpenPlatform::Linux => {
+            if lower.ends_with(".desktop") && has_gio {
+                return Ok(("gio".to_string(), vec!["launch".to_string(), t.to_string()], None));
+            }
+            Ok(("xdg-open".to_string(), vec![t.to_string()], None))
+        }
+    }
+}
+
+/// macOS 的速达拉起：`open` 接手 .app 与文件；手动登记的可执行文件 / 脚本直接起自己。
+#[cfg(target_os = "macos")]
+pub fn shell_open(target: &str) -> Result<(), String> {
+    let (program, args, dir) = open_command_for(OpenPlatform::Macos, target, false)?;
+    spawn_detached(&program, &args, dir.as_deref())
+}
+
+/// Linux（以及其它 Unix）的速达拉起：见 open_command_for。
+/// gio 存在但 `gio launch` 起不来（比如 PATH 里是个坏 shim）时，退 xdg-open 再试一次。
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn shell_open(target: &str) -> Result<(), String> {
+    let has_gio = find_on_path("gio");
+    let (program, args, dir) = open_command_for(OpenPlatform::Linux, target, has_gio)?;
+    match spawn_detached(&program, &args, dir.as_deref()) {
+        Ok(()) => Ok(()),
+        Err(e) if program == "gio" => {
+            let t = target.trim().to_string();
+            spawn_detached("xdg-open", &[t], None).map_err(|e2| format!("{e}；xdg-open 也失败：{e2}"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Unix 的 XDG 数据目录列表（纯函数，给定环境值）：用户目录在前，去重、只留绝对路径。
+/// XDG_DATA_HOME（缺省 ~/.local/share）→ XDG_DATA_DIRS（缺省 /usr/local/share:/usr/share）。
+/// 速达扫描用它的 <share>/applications；图标查找用它的 <share>/icons 与 <share>/pixmaps。
+#[allow(dead_code)]
+pub(crate) fn linux_data_dirs_from(
+    data_dirs: Option<&str>,
+    home: Option<&std::ffi::OsStr>,
+    data_home: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    // 注意：XDG 的值按 Unix 语义判断「以 / 开头」，不能用 Path::is_absolute——
+    // 在 Windows 上（单测也跑在那里）PathBuf("/home/u/.local/share").is_absolute() 是 false（缺盘符）。
+    let mut add = |p: PathBuf| {
+        let s = p.to_string_lossy();
+        let rooted = s.starts_with('/') || p.is_absolute();
+        if rooted && !s.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    let user = data_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local").join("share")));
+    if let Some(u) = user {
+        add(u);
+    }
+    let dirs = data_dirs
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("/usr/local/share:/usr/share");
+    for d in dirs.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        add(PathBuf::from(d));
+    }
+    out
+}
+
+/// 手动登记在 Unix 上的平台规则（纯枚举，便于单测同时覆盖 macOS 与 Linux；实际平台见 unix_platform）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum UnixPlatform {
+    Macos,
+    Linux,
+}
+
+/// 当前编译目标在手动登记 / 打开规则里的归类：macOS → Macos，其余 Unix（Linux、BSD…）→ Linux。
+/// 不按平台 cfg 掉本函数，Windows 单测也能调用（Windows 上返回 Linux，只用于纯函数测试）。
+#[allow(dead_code)]
+fn unix_platform() -> UnixPlatform {
+    if cfg!(target_os = "macos") {
+        UnixPlatform::Macos
+    } else {
+        UnixPlatform::Linux
+    }
+}
+
+/// 扩展名白名单（Unix）：macOS 收 .app（目录包）与 .sh；Linux 收 .desktop。
+/// 其余可执行程序（AppImage、无后缀二进制、+x 的 .sh …）不靠扩展名，靠执行位。
+#[allow(dead_code)]
+fn unix_manual_exts(platform: UnixPlatform) -> &'static [&'static str] {
+    match platform {
+        UnixPlatform::Macos => &["app", "sh"],
+        UnixPlatform::Linux => &["desktop"],
+    }
+}
+
+/// Unix 手动登记的错误文案里的「只收什么」提示。
+#[allow(dead_code)]
+fn unix_manual_hint(platform: UnixPlatform) -> &'static str {
+    match platform {
+        UnixPlatform::Macos => ".app / .sh / 可执行文件",
+        UnixPlatform::Linux => ".desktop / 可执行文件（任何有执行位的程序或脚本）",
+    }
+}
+
+/// Unix 的手动登记校验（纯逻辑，executable 由调用方用 is_executable_file 算好，便于 Windows 单测覆盖）：
+/// - 必须是绝对路径、必须存在（否则「要给完整路径」/「找不到这个文件」，与 Windows 同款文案）。
+/// - 目录：只有 macOS 的 .app 包算合法目标；其余目录一律「这不是一个文件：…（只收 …）」。
+/// - 文件：扩展名在该平台的列表里（macOS .app/.sh；Linux .desktop），或者有可执行位（任何名字）。
+///   既不是白名单扩展名、又没有执行位 → 「只收 … 这类程序文件」。
+#[allow(dead_code)]
+fn validate_unix_manual_target(target: &str, platform: UnixPlatform, executable: bool) -> Result<(), String> {
+    let p = Path::new(target);
+    if !p.is_absolute() {
+        return Err(format!(
+            "要给完整路径，比如 /Applications/Demo.app（现在是「{target}」）"
+        ));
+    }
+    let meta = std::fs::metadata(target).map_err(|_| format!("找不到这个文件：{target}"))?;
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if meta.is_dir() {
+        if platform == UnixPlatform::Macos && ext == "app" {
+            return Ok(());
+        }
+        return Err(format!(
+            "这不是一个文件：{target}（只收 {}）",
+            unix_manual_hint(platform)
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("这不是一个文件：{target}"));
+    }
+    let allowed_ext = unix_manual_exts(platform).contains(&ext.as_str());
+    if allowed_ext || (executable && is_executable_file(p)) {
+        return Ok(());
+    }
+    Err(format!(
+        "只收 {} 这类程序文件（现在是「{target}」）",
+        unix_manual_hint(platform)
+    ))
+}
+
+/// 当前进程环境下的 XDG 数据目录（扫描用：XDG_DATA_HOME/XDG_DATA_DIRS；用户目录在前）。
+#[allow(dead_code)]
+pub(crate) fn linux_data_dirs() -> Vec<PathBuf> {
+    let data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    let home = std::env::var_os("HOME");
+    let data_home = std::env::var_os("XDG_DATA_HOME");
+    linux_data_dirs_from(data_dirs.as_deref(), home.as_deref(), data_home.as_deref())
+}
+
+/// 图标主题搜索用的数据目录：XDG 那套之外永远补上系统标准的 /usr/local/share 与 /usr/share
+/// （即使 XDG_DATA_DIRS 被改过，/usr/share/pixmaps、/usr/share/icons 也还该找）。
+#[allow(dead_code)]
+pub(crate) fn linux_icon_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = linux_data_dirs();
+    for std_dir in ["/usr/local/share", "/usr/share"] {
+        let p = PathBuf::from(std_dir);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1425,4 +2576,574 @@ mod tests {
         assert!(!is_launchable_exe(""));
         assert!(!is_launchable_exe("C:\\Windows\\system32\\services.msc"));
     }
+
+    // ================= 非 Windows 支持（.app / .desktop / plist）的纯函数测试：Windows 上也跑 =================
+
+    /// 在临时目录里造一个目录树。dirs 里的目录会被创建。
+    fn tmp_app_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("helm-apps-{tag}-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 给测试文件加执行位（Unix）；Windows 上没有执行位概念，什么也不做。
+    fn make_exec(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut m = std::fs::metadata(p).unwrap().permissions();
+            m.set_mode(0o755);
+            std::fs::set_permissions(p, m).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = p;
+        }
+    }
+
+    #[test]
+    fn desktop_parse_prefers_zh_name_and_strips_field_codes() {
+        let text = "[Desktop Entry]\n\
+            Type=Application\n\
+            Name=Visual Studio Code\n\
+            Name[zh_CN]=代码编辑器\n\
+            GenericName=Text Editor\n\
+            Comment=Hello;World\n\
+            Exec=\"/opt/My Apps/code\" --new-window --enable-features=A\\,B %F %u\n\
+            Icon=vscode\n\
+            Terminal=false\n\
+            Categories=Development;IDE;TextEditor;\n";
+        let e = parse_desktop_entry(text).expect("合法的 .desktop");
+        assert_eq!(e.name, "代码编辑器");
+        assert_eq!(e.argv, vec!["/opt/My Apps/code", "--new-window", "--enable-features=A,B"]);
+        assert_eq!(e.icon.as_deref(), Some("vscode"));
+        assert!(!e.terminal);
+        assert_eq!(e.categories, vec!["Development", "IDE", "TextEditor"]);
+        // 没有 Name[zh_CN] 时退到 Name；没有 Categories / Icon 时为 None / 空。
+        let e = parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %U\n").unwrap();
+        assert_eq!(e.name, "Firefox");
+        assert_eq!(e.argv, vec!["firefox"]);
+        assert_eq!(e.icon, None);
+        assert!(e.categories.is_empty());
+        assert_eq!(e.dir, "");
+        // Name[zh_CN] 是空串：仍用 Name。
+        let e = parse_desktop_entry("[Desktop Entry]\nType=Application\nName=GIMP\nName[zh_CN]=\nExec=gimp\n").unwrap();
+        assert_eq!(e.name, "GIMP");
+    }
+
+    #[test]
+    fn desktop_parse_strips_placeholders_and_handles_quotes_escapes_env() {
+        // 字段码：%f %F %u %U %i %c %k %d %D %n %N %v %m 全去掉；%% 还原为 %。
+        let e = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Tool\nExec=/usr/bin/tool %f %F %u %U %i %c %k --pct=100%% --note=%n\n",
+        )
+        .unwrap();
+        assert_eq!(e.argv, vec!["/usr/bin/tool", "--pct=100%", "--note="]);
+        // 单引号、双引号内空格；双引号内 \" 与 \\ 的转义；引号外 \s 是 Exec 的分词转义（不是字符串转义）。
+        let e = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Q\nExec='My Tool' \"C:\\\\Program Files\\\\x\" --title=\"a b\" \"say \\\"hi\\\"\" %U\n",
+        )
+        .unwrap();
+        assert_eq!(e.argv[0], "My Tool");
+        assert_eq!(e.argv[1], "C:\\Program Files\\x");
+        assert_eq!(e.argv[2], "--title=a b");
+        assert_eq!(e.argv[3], "say \"hi\"");
+        assert_eq!(e.argv.len(), 4);
+        // env 前缀：env VAR=val /usr/bin/app --flag  → /usr/bin/app --flag。
+        let e = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=E\nExec=env FOO=bar LANG=C.UTF-8 /usr/bin/app --flag %F\n",
+        )
+        .unwrap();
+        assert_eq!(e.argv, vec!["/usr/bin/app", "--flag"]);
+        let e = parse_desktop_entry("[Desktop Entry]\nType=Application\nName=E\nExec=/usr/bin/env FOO=bar /opt/x\n").unwrap();
+        assert_eq!(e.argv, vec!["/opt/x"]);
+        // Path= / Terminal=true / Icon= 绝对路径。
+        let e = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=T\nExec=/usr/bin/term --hold\nIcon=/opt/t/icon.png\nPath=/home/u/work\nTerminal=true\n",
+        )
+        .unwrap();
+        assert!(e.terminal);
+        assert_eq!(e.dir, "/home/u/work");
+        assert_eq!(e.icon.as_deref(), Some("/opt/t/icon.png"));
+    }
+
+    #[test]
+    fn desktop_parse_skips_hidden_nodisplay_non_application_and_missing_exec() {
+        let base = |extra: &str| format!("[Desktop Entry]\nType=Application\nName=Demo\nExec=/usr/bin/demo\n{extra}");
+        assert!(parse_desktop_entry(&base("")).is_some());
+        assert!(parse_desktop_entry(&base("NoDisplay=true\n")).is_none());
+        assert!(parse_desktop_entry(&base("Hidden=true\n")).is_none());
+        // 大小写不敏感的 true 也算；false 不算。
+        assert!(parse_desktop_entry(&base("Hidden=True\n")).is_none());
+        assert!(parse_desktop_entry(&base("Hidden=false\nNoDisplay=false\n")).is_some());
+        // Type 不是 Application：Link / Directory / 缺失 / 大小写不对。
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Link\nName=Demo\nExec=/usr/bin/demo\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Directory\nName=Demo\nExec=/usr/bin/demo\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nName=Demo\nExec=/usr/bin/demo\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=application\nName=Demo\nExec=/usr/bin/demo\n").is_none());
+        // 无 Exec / 空 Exec / 纯占位符 Exec / 无 Name / 空 Name。
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Demo\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Demo\nExec=\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Demo\nExec=%F %U\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nExec=/usr/bin/demo\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=\nExec=/usr/bin/demo\n").is_none());
+        // 注释 / 空行 / 别的段（Desktop Action 的 Name / Exec 不顶替主入口）。
+        let text = "# comment\n\n[Desktop Entry]\nType=Application\nName=Main\nExec=/usr/bin/main\nIcon=main\n\n[Desktop Action new]\nName=New Window\nExec=/usr/bin/main --new\nIcon=other\n";
+        let e = parse_desktop_entry(text).unwrap();
+        assert_eq!(e.name, "Main");
+        assert_eq!(e.argv, vec!["/usr/bin/main"]);
+        assert_eq!(e.icon.as_deref(), Some("main"));
+        // [Desktop Entry] 后面出现内联注释行不影响；[Desktop Entry] 之前段里的键被忽略。
+        let text = "[Other]\nName=Wrong\n[Desktop Entry]\nType=Application\nName=Right\nExec=/usr/bin/right\n";
+        let e = parse_desktop_entry(text).unwrap();
+        assert_eq!(e.name, "Right");
+        // 值里的 \\s 等字符串转义。
+        let e = parse_desktop_entry("[Desktop Entry]\nType=Application\nName=My\\sTool\nExec=/usr/bin/x\n").unwrap();
+        assert_eq!(e.name, "My Tool");
+    }
+
+    #[test]
+    fn plist_text_parsing_reads_string_keys_and_ignores_comments_and_other_types() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <!-- <key>CFBundleExecutable</key><string>Wrong</string> -->
+    <key>CFBundleIdentifier</key><string>com.example.demo</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleExecutable</key><string>DemoMain</string>
+    <key>CFBundleIconFile</key><string>DemoIcon</string>
+    <key>CFBundleName</key><string>Demo &amp; Co &#65;</string>
+</dict></plist>"#;
+        assert_eq!(plist_string(text, "CFBundleExecutable").as_deref(), Some("DemoMain"));
+        assert_eq!(plist_string(text, "CFBundleIconFile").as_deref(), Some("DemoIcon"));
+        assert_eq!(plist_string(text, "CFBundleIdentifier").as_deref(), Some("com.example.demo"));
+        assert_eq!(plist_string(text, "CFBundleName").as_deref(), Some("Demo & Co A"));
+        assert_eq!(plist_string(text, "Missing"), None);
+        // 非字符串值不返回；后面的同名键仍能命中。
+        assert_eq!(plist_string("<key>K</key><true/><key>K</key><string>ok</string>", "K").as_deref(), Some("ok"));
+        assert_eq!(plist_string("<key>K</key><integer>3</integer>", "K"), None);
+        // 不是 XML（二进制 plist 的魔数 bplist00 等）→ None，不 panic。
+        assert_eq!(plist_string("bplist00\u{1}\u{2}CFBundleExecutable", "CFBundleExecutable"), None);
+        assert_eq!(plist_string("", "K"), None);
+    }
+
+    #[test]
+    fn macos_icon_filename_defaults_extends_and_keeps_suffix() {
+        let icns = |v: &str| format!("<key>CFBundleIconFile</key><string>{v}</string>");
+        assert_eq!(macos_icon_filename("<dict></dict>"), "AppIcon.icns", "缺键默认 AppIcon");
+        assert_eq!(macos_icon_filename(&icns("AppIcon")), "AppIcon.icns");
+        assert_eq!(macos_icon_filename(&icns("MyIcon.icns")), "MyIcon.icns");
+        assert_eq!(macos_icon_filename(&icns("")), "AppIcon.icns");
+        assert_eq!(macos_icon_filename(&icns("  Brand  ")), "Brand.icns");
+        assert_eq!(macos_icon_filename(&icns("Sub/Brand")), "Brand.icns");
+        assert_eq!(macos_icon_filename(&icns("../../etc/passwd")), "passwd.icns", "只取文件名部分");
+        assert_eq!(macos_icon_filename(&icns("..")), "AppIcon.icns");
+    }
+
+    #[test]
+    fn macos_fake_app_bundle_resolves_executable_dir_and_icon() {
+        let root = tmp_app_dir("macapp");
+        let app = root.join("Demo.app");
+        let contents = app.join("Contents");
+        let macos = contents.join("MacOS");
+        let resources = contents.join("Resources");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(macos.join("DemoBin"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(contents.join("Info.plist"), "<plist><dict><key>CFBundleExecutable</key><string>DemoBin</string><key>CFBundleIconFile</key><string>BrandIcon</string></dict></plist>").unwrap();
+        std::fs::write(resources.join("AppIcon.icns"), b"fake-icns").unwrap();
+        std::fs::write(resources.join("BrandIcon.icns"), b"fake-brand").unwrap();
+        let info = macos_app_launch_info(&app).expect("能解析假的 .app");
+        assert_eq!(info.program, macos.join("DemoBin").display().to_string());
+        assert_eq!(info.dir, macos.display().to_string());
+        assert!(info.args.is_empty() && !info.terminal);
+        assert_eq!(info.icon, Some(resources.join("BrandIcon.icns").display().to_string()), "应优先用 CFBundleIconFile 指定的图标");
+        // 解析出的程序名（小写）是进程匹配键——没有 .exe 后缀也可以。
+        assert_eq!(unix_target_exe_keys(&app.display().to_string()), vec!["demobin".to_string()]);
+        // exe_key_of 的 Unix 分支是 unix_exe_key；Windows 上 exe_key_of 只认 .exe（Windows 进程名）所以这里直接测 unix_exe_key。
+        assert_eq!(unix_exe_key(&info.program).as_deref(), Some("demobin"));
+        assert!(unix_target_exe_keys(&info.program).contains(&"demobin".to_string()));
+        // 没有 CFBundleIconFile：图标名默认 AppIcon.icns。
+        std::fs::write(contents.join("Info.plist"), "<plist><dict><key>CFBundleExecutable</key><string>DemoBin</string></dict></plist>").unwrap();
+        let info = macos_app_launch_info(&app).unwrap();
+        assert_eq!(info.icon, Some(resources.join("AppIcon.icns").display().to_string()));
+        // CFBundleIconFile 常见等价写法：<string>AppIcon</string> 与 <string>AppIcon.icns</string> 等价。
+        std::fs::write(contents.join("Info.plist"), "<plist><dict><key>CFBundleExecutable</key><string>DemoBin</string><key>CFBundleIconFile</key><string>AppIcon.icns</string></dict></plist>").unwrap();
+        let first_icon = macos_icon_candidates_for(&app)[0].clone();
+        assert_eq!(first_icon, resources.join("AppIcon.icns"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn macos_bundle_falls_back_to_sole_executable_when_plist_missing_or_binary() {
+        let root = tmp_app_dir("macfallback");
+        let app = root.join("Fallback.app");
+        let contents = app.join("Contents");
+        let macos = contents.join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        // 没有 Info.plist：Contents/MacOS 里只有一个可执行候选（另一个是不可执行的说明文件）→ 用它。
+        // 说明文件 readme.txt 只在 Unix 上造：Windows 没有执行位概念（is_executable_file 对普通文件一律 true），
+        // 两个文件会被当成两个可执行候选。Unix 上它没有执行位，不应参与「唯一可执行」的判断。
+        std::fs::write(macos.join("OnlyBin"), b"x").unwrap();
+        make_exec(&macos.join("OnlyBin"));
+        #[cfg(unix)]
+        std::fs::write(macos.join("readme.txt"), b"x").unwrap();
+        let info = macos_app_launch_info(&app).expect("缺 plist 时应回退到唯一候选");
+        assert_eq!(info.program, macos.join("OnlyBin").display().to_string());
+        // 二进制 plist（bplist00 + 垃圾字节）：文本解析读不出，同样回退。
+        std::fs::write(contents.join("Info.plist"), [b'b', b'p', b'l', b'i', b's', b't', b'0', b'0', 0xff, 0x00, 0x01]).unwrap();
+        assert_eq!(unix_launch_info(&app.display().to_string()).unwrap().program, macos.join("OnlyBin").display().to_string());
+        // plist 里写的 CFBundleExecutable 在 MacOS 里不存在 → 也回退。
+        std::fs::write(contents.join("Info.plist"), "<key>CFBundleExecutable</key><string>Ghost</string>").unwrap();
+        assert_eq!(macos_bundle_executable(&app).as_deref(), Some("OnlyBin"));
+        // 存在两个可执行候选且没有 plist：不猜。先把 plist 挪走（下面会重新写）。
+        let macos2 = contents.join("MacOS");
+        std::fs::write(macos2.join("SecondBin"), b"x").unwrap();
+        make_exec(&macos2.join("SecondBin"));
+        make_exec(&macos2.join("OnlyBin"));
+        std::fs::remove_file(contents.join("Info.plist")).unwrap();
+        assert_eq!(macos_exec_fallback(&macos2), None, "两个可执行候选不猜");
+        assert!(macos_app_launch_info(&app).is_none());
+        // 有 plist 时即使有多个候选也以 plist 为准。
+        std::fs::write(contents.join("Info.plist"), "<key>CFBundleExecutable</key><string>SecondBin</string>").unwrap();
+        assert_eq!(macos_bundle_executable(&app).as_deref(), Some("SecondBin"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pick_sole_executable_only_accepts_a_single_candidate() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_sole_executable(&v(&["a"]), &v(&["a", "b"])), Some("a".into()));
+        assert_eq!(pick_sole_executable(&v(&["a", "b"]), &v(&["a", "b"])), None);
+        assert_eq!(pick_sole_executable(&v(&[]), &v(&["a"])), Some("a".into()), "没有可执行位但只有一个文件");
+        assert_eq!(pick_sole_executable(&v(&[]), &v(&["a", "b"])), None);
+        assert_eq!(pick_sole_executable(&v(&[]), &v(&[])), None);
+    }
+
+    #[test]
+    fn collect_mac_apps_walks_roots_to_depth_three_and_skips_boring_names() {
+        let root = tmp_app_dir("macscan");
+        let mk = |rel: &str| { let p = root.join(rel); std::fs::create_dir_all(&p).unwrap(); p };
+        mk("Applications/Safari.app");
+        mk("Applications/Utilities/Terminal.app");
+        mk("Applications/Vendor/Product/Nested.app");
+        mk("Applications/Vendor/Product/Tool/Deeper/TooDeep.app"); // Tool 已在深度 3，不再下钻到 Deeper（深度封顶）
+        mk("Applications/Uninstall Safari.app"); // boring 名字跳过
+        mk("Applications/Utilities/Calculator.app"); // 放在 Applications 树下：判定只看路径是否 /System/，临时目录不可能在 /System 下
+        // （真实的 /System/Applications/Utilities 由下面 mac_app_is_system 的直接断言覆盖）。
+        std::fs::write(root.join("Applications/NotAnApp.txt"), "x").unwrap();
+        let mut out: Vec<FoundApp> = Vec::new();
+        collect_mac_apps(&[root.join("Applications"), root.join("System Applications")], &mut out);
+        let names: Vec<&str> = out.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"Safari"), "{names:?}");
+        assert!(names.contains(&"Terminal"));
+        assert!(names.contains(&"Nested"));
+        assert!(!names.contains(&"TooDeep"), "深度 > 3 的不扫：{names:?}");
+        assert!(!names.contains(&"Uninstall Safari"), "boring 过滤：{names:?}");
+        assert!(names.contains(&"Calculator"));
+        assert!(!names.contains(&"NotAnApp"));
+        let get = |n: &str| out.iter().find(|(name, _, _, _)| name == n).unwrap().clone();
+        let safari = get("Safari");
+        assert_eq!(safari.1, root.join("Applications").join("Safari.app").display().to_string(), "target 是 .app 的绝对路径");
+        assert_eq!(safari.2, None, "父目录是 Applications → 不分类");
+        assert_eq!(safari.3, "lnk");
+        let terminal = get("Terminal");
+        assert_eq!(terminal.2.as_deref(), Some("Utilities"), "分类取父目录名");
+        assert_eq!(terminal.3, "lnk");
+        let nested = get("Nested");
+        assert_eq!(nested.2.as_deref(), Some("Product"));
+        let calc = get("Calculator");
+        assert_eq!(calc.2.as_deref(), Some("Utilities"));
+        assert_eq!(calc.3, "lnk", "临时目录里的应用（不在 /System/ 下）记 lnk");
+        // 真实 macOS 系统目录判定（纯字符串，不碰磁盘）：/System/Applications 与 /System/Library 下记 system，其余 lnk。
+        assert!(mac_app_is_system(Path::new("/System/Applications/Safari.app")));
+        assert!(mac_app_is_system(Path::new("/System/Applications/Utilities/Terminal.app")));
+        assert!(mac_app_is_system(Path::new("/System/Library/CoreServices/Finder.app")));
+        assert!(!mac_app_is_system(Path::new("/Applications/Safari.app")));
+        assert!(!mac_app_is_system(Path::new("/SystemX/Fake.app")), "前缀要按目录边界比");
+        assert!(!mac_app_is_system(Path::new("/Applications/../Applications/Fake.app")), "词法 .. 消掉后仍在 /Applications 下");
+        assert!(mac_app_is_system(Path::new("/Applications/../System/Applications/Real.app")), "消掉 .. 后确实是 /System/Applications");
+        assert!(!mac_app_is_system(Path::new("/Applications/Game/../Fake.app")));
+        // 不存在的根目录不报错。
+        let mut none = Vec::new();
+        collect_mac_apps(&[root.join("Nope")], &mut none);
+        assert!(none.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn macos_iife_and_target_exe_keys() {
+        // target_exe_keys 非 Windows 分支按平台分；这里直接测纯逻辑 unix_target_exe_keys：
+        assert_eq!(unix_target_exe_keys("/Applications/Nope.app"), vec!["nope.app".to_string()], "解析不了的 .app 退回目标自身文件名");
+        assert_eq!(unix_target_exe_keys("  \"/opt/Tools/My Runner\"  "), vec!["my runner".to_string()]);
+        assert_eq!(unix_target_exe_keys("/usr/bin/code"), vec!["code".to_string()]);
+        assert_eq!(unix_target_exe_keys("code"), vec!["code".to_string()]);
+        assert!(unix_target_exe_keys("   ").is_empty());
+        assert_eq!(unix_exe_key("https://example.com/<script>"), None, "Decode 之外的目标不参与");
+    }
+
+    #[test]
+    fn collect_desktops_scans_two_levels_and_skips_by_filename_metadata() {
+        let root = tmp_app_dir("linuxscan");
+        let apps = root.join("applications");
+        std::fs::create_dir_all(apps.join("sub")).unwrap();
+        std::fs::create_dir_all(apps.join("a/b/c")).unwrap();
+        let w = |p: &Path, s: &str| std::fs::write(p, s).unwrap();
+        w(&apps.join("code.desktop"), "[Desktop Entry]\nType=Application\nName=Code\nName[zh_CN]=代码\nExec=/usr/share/code/code %F\nIcon=vscode\nCategories=Development;IDE;\n");
+        w(&apps.join("sub/notes.desktop"), "[Desktop Entry]\nType=Application\nName=Notes\nExec=notes %U\nCategories=Utility;\n");
+        w(&apps.join("top.desktop"), "[Desktop Entry]\nType=Application\nName=Top\nExec=top\nCategories=System;Monitor;\n");
+        w(&apps.join("settings.desktop"), "[Desktop Entry]\nType=Application\nName=Settings\nExec=settings\nCategories=Settings;DesktopSettings;\n");
+        w(&apps.join("game.desktop"), "[Desktop Entry]\nType=Application\nName=Game\nExec=game\nCategories=Game;\n");
+        w(&apps.join("hidden.desktop"), "[Desktop Entry]\nType=Application\nName=Hidden\nExec=hidden\nHidden=true\n");
+        w(&apps.join("nodisplay.desktop"), "[Desktop Entry]\nType=Application\nName=NoDisplay\nExec=x\nNoDisplay=true\n");
+        w(&apps.join("link.desktop"), "[Desktop Entry]\nType=Link\nName=Web Link\nURL=https://example.com\n");
+        w(&apps.join("noexec.desktop"), "[Desktop Entry]\nType=Application\nName=No Exec\n");
+        w(&apps.join("uninstall.desktop"), "[Desktop Entry]\nType=Application\nName=Uninstall Game\nExec=uninstall\n");
+        w(&apps.join("readme.txt"), "not a desktop file");
+        w(&apps.join("a/b/c/deep.desktop"), "[Desktop Entry]\nType=Application\nName=Deep\nExec=deep\n");
+        let mut out: Vec<FoundApp> = Vec::new();
+        collect_desktops(&[apps.clone()], &mut out);
+        let names: Vec<&str> = out.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"代码"), "Name[zh_CN] 优先：{names:?}");
+        assert!(!names.contains(&"Code"));
+        assert!(names.contains(&"Notes"), "子目录（深度 1）要扫");
+        let notes = out.iter().find(|(n, _, _, _)| n == "Notes").unwrap();
+        // 不论临时目录在哪，Categories 含 Utility 都记 system。
+        assert_eq!(notes.3, "system", "Categories 含 Utility 记 system");
+        assert_eq!(notes.2.as_deref(), Some("Utility"), "category 取 Categories 第一项");
+        assert!(out.iter().find(|(n, _, _, _)| n == "Top").unwrap().3 == "system");
+        assert!(out.iter().find(|(n, _, _, _)| n == "Settings").unwrap().3 == "system");
+        assert!(names.contains(&"Game"));
+        assert!(names.contains(&"Settings"));
+        assert!(!names.contains(&"Hidden") && !names.contains(&"NoDisplay"));
+        assert!(!names.contains(&"Web Link") && !names.contains(&"No Exec"));
+        assert!(!names.contains(&"Uninstall Game"), "boring 过滤");
+        assert!(!names.contains(&"Deep"), "深度 > 2 的不扫");
+        let code = out.iter().find(|(n, _, _, _)| n == "代码").unwrap();
+        assert_eq!(code.1, apps.join("code.desktop").display().to_string(), "target 是 .desktop 绝对路径");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn linux_system_kind_rule() {
+        let none: &[String] = &[];
+        assert!(linux_entry_is_system(Path::new("/usr/share/applications/a.desktop"), none));
+        assert!(linux_entry_is_system(Path::new("/usr/local/share/applications/a.desktop"), none));
+        assert!(!linux_entry_is_system(Path::new("/home/u/.local/share/applications/a.desktop"), none));
+        assert!(!linux_entry_is_system(Path::new("/opt/app/a.desktop"), none));
+        assert!(linux_entry_is_system(Path::new("/usr/share/applications/../share/a.desktop"), &["Game".to_string()]), ".. 归一后仍在 /usr/share 下");
+        assert!(!linux_entry_is_system(Path::new("/usr/share/../home/u/.local/share/applications/a.desktop"), &["Game".to_string()]), ".. 归一后不在 /usr/share 下");
+        assert!(!linux_entry_is_system(Path::new("/usr/shareX/applications/a.desktop"), none), "前缀要带 / 边界");
+        assert_eq!(normalize_lexical_path(Path::new("/usr/local/share/applications/./a/../b.desktop")), "/usr/local/share/applications/b.desktop");
+        assert_eq!(normalize_lexical_path(Path::new("relative/../x")), "x");
+        assert_eq!(normalize_lexical_path(Path::new("../x")), "../x");
+        assert!(!linux_entry_is_system(Path::new("/opt/x.desktop"), &["Development".to_string()]));
+        for c in ["Utility", "System", "Settings"] {
+            assert!(linux_entry_is_system(Path::new("/opt/x.desktop"), &[c.to_string()]));
+        }
+    }
+
+    #[test]
+    fn linux_data_dirs_default_to_xdg_and_put_user_first() {
+        use std::ffi::OsStr;
+        let home = OsStr::new("/home/u");
+        let d = linux_data_dirs_from(None, Some(home), None);
+        assert_eq!(d, vec![PathBuf::from("/home/u/.local/share"), PathBuf::from("/usr/local/share"), PathBuf::from("/usr/share")]);
+        let d = linux_data_dirs_from(Some("/opt/share:/home/u/.local/share:/usr/share"), Some(home), None);
+        assert_eq!(d, vec![PathBuf::from("/home/u/.local/share"), PathBuf::from("/opt/share"), PathBuf::from("/usr/share")], "用户目录在前 + 去重");
+        let d = linux_data_dirs_from(Some(""), Some(home), Some(OsStr::new("/custom/data")));
+        assert_eq!(d[0], PathBuf::from("/custom/data"), "XDG_DATA_HOME 优先");
+        assert!(d.contains(&PathBuf::from("/usr/share")));
+        let d = linux_data_dirs_from(Some("relative:/usr/share"), None, None);
+        assert_eq!(d, vec![PathBuf::from("/usr/share")], "没有 HOME、相对路径被忽略");
+    }
+
+    #[test]
+    fn linux_desktop_launch_info_reads_exec_path_terminal_and_icon() {
+        let root = tmp_app_dir("linuxlaunch");
+        let desk = root.join("term.desktop");
+        std::fs::write(&desk, "[Desktop Entry]\nType=Application\nName=Term\nExec=/usr/bin/term --hold -x %F\nIcon=org.example.Term\nPath=/tmp\nTerminal=true\n").unwrap();
+        let info = linux_desktop_launch_info(&desk).expect("解析 .desktop");
+        assert_eq!(info.program, "/usr/bin/term");
+        assert_eq!(info.args, vec!["--hold", "-x"]);
+        assert_eq!(info.dir, "/tmp");
+        assert!(info.terminal);
+        assert_eq!(info.icon.as_deref(), Some("org.example.Term"));
+        let target = desk.display().to_string();
+        assert_eq!(unix_target_exe_keys(&target), vec!["term".to_string()], "进程名取 Exec 程序的文件名，不是 .desktop 文件名");
+        let spec = launch_spec_unix_only_for_test(&target);
+        assert_eq!(spec.program, "/usr/bin/term");
+        // 被隐藏 / 非 Application 的 .desktop：没有启动信息。
+        let hidden = root.join("h.desktop");
+        std::fs::write(&hidden, "[Desktop Entry]\nType=Application\nName=H\nExec=/usr/bin/h\nNoDisplay=true\n").unwrap();
+        assert!(unix_launch_info(&hidden.display().to_string()).is_none());
+        assert!(unix_launch_info(&root.join("missing.desktop").display().to_string()).is_none());
+        // 普通文件（手动添加的可执行文件 / 脚本）：启动信息就是它自己。
+        let script = root.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let info = unix_launch_info(&script.display().to_string()).unwrap();
+        assert_eq!(info.program, script.display().to_string());
+        assert!(info.args.is_empty());
+        assert_eq!(info.dir, root.display().to_string());
+        assert_eq!(unix_target_exe_keys(&script.display().to_string()), vec!["run.sh".to_string()]);
+        assert!(unix_launch_info(&root.display().to_string()).is_none(), "普通目录不是可启动目标");
+        assert!(launch_spec_unix_only_for_test("/definitely/missing/xyz.desktop").program.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 非 Windows 的 launch_spec 与 Linux 版形状一致；这里在任意平台上直接验 unix_launch_info + join_exec_args。
+    struct SpecProbe { program: String }
+    fn launch_spec_unix_only_for_test(target: &str) -> SpecProbe {
+        SpecProbe { program: unix_launch_info(target).map(|i| i.program).unwrap_or_default() }
+    }
+
+    #[test]
+    fn join_exec_args_quotes_only_when_needed() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(join_exec_args(&v(&[])), "");
+        assert_eq!(join_exec_args(&v(&["--hold", "-x"])), "--hold -x");
+        assert_eq!(join_exec_args(&v(&["--title", "My File.txt"])), "--title \"My File.txt\"");
+        assert_eq!(join_exec_args(&v(&["say \"hi\"", "C:\\x"])), "\"say \\\"hi\\\"\" \"C:\\\\x\"");
+        assert_eq!(join_exec_args(&v(&[""])), "\"\"");
+    }
+
+    #[test]
+    fn find_in_path_in_resolves_bare_commands_only() {
+        let root = tmp_app_dir("pathfind");
+        let bin1 = root.join("bin1");
+        let bin2 = root.join("bin2");
+        std::fs::create_dir_all(&bin1).unwrap();
+        std::fs::create_dir_all(&bin2).unwrap();
+        let tool = bin2.join("my-tool");
+        std::fs::write(&tool, "x").unwrap();
+        make_exec(&tool);
+        // 目录在 PATH 里的先后顺序决定命中谁：bin1 没有 → 找到 bin2 的。
+        let pv = std::env::join_paths([&bin1, &bin2]).unwrap();
+        assert_eq!(find_in_path_in("my-tool", &pv), Some(tool.clone()));
+        // bin1 里也放一个同名的 → 先命中 bin1。
+        let first = bin1.join("my-tool");
+        std::fs::write(&first, "x").unwrap();
+        make_exec(&first);
+        assert_eq!(find_in_path_in("my-tool", &pv), Some(first.clone()));
+        // 不存在 / 空命令 / 带斜杠的命令名都不在 PATH 里找。
+        assert_eq!(find_in_path_in("not-there", &pv), None);
+        assert_eq!(find_in_path_in("", &pv), None);
+        assert_eq!(find_in_path_in("/bin/sh", &pv), None);
+        // 解析器：带路径分隔符的原样保留；找不到的裸命令保留原名。
+        assert_eq!(resolve_program_in("/opt/x/tool", Some(&pv)), "/opt/x/tool");
+        assert_eq!(resolve_program_in("my-tool", Some(&pv)), first.display().to_string());
+        assert_eq!(resolve_program_in("missing-tool", Some(&pv)), "missing-tool");
+        assert_eq!(resolve_program_in("my-tool", None), "my-tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 没有执行位的同名文件不算找到（模拟非可执行文件）。
+            let plain = bin1.join("plain-file");
+            std::fs::write(&plain, "x").unwrap();
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(find_in_path_in("plain-file", &pv), None);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn open_command_decisions_for_macos_and_linux() {
+        let root = tmp_app_dir("opencmd");
+        let tail = |c: &(String, Vec<String>, Option<String>)| (c.0.clone(), c.1.clone());
+        let app = root.join("Demo.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let app_s = app.display().to_string();
+        // 决策规则用显式 executable 标志测（Windows 没有执行位，is_executable_file 对所有普通文件都为真）。
+        // 这里传的 executable 就是 open_command_for 对「无执行位的普通文件」算出的值。
+        // macOS：.app 交给 open -- <路径>。
+        assert_eq!(tail(&open_command_decide(OpenPlatform::Macos, &app_s, false, false).unwrap()), ("open".into(), vec!["--".into(), app_s.clone()]));
+        // macOS：普通文件 / 目录也交给 open（不直接执行）。
+        let doc = root.join("note.txt");
+        std::fs::write(&doc, "x").unwrap();
+        let doc_s = doc.display().to_string();
+        assert_eq!(tail(&open_command_decide(OpenPlatform::Macos, &doc_s, false, false).unwrap()), ("open".into(), vec!["--".into(), doc_s.clone()]));
+        assert_eq!(open_command_decide(OpenPlatform::Macos, &root.display().to_string(), false, false).unwrap().0, "open");
+        // Linux：.desktop 有 gio → gio launch；没有 gio → xdg-open。
+        let desk = root.join("demo.desktop");
+        std::fs::write(&desk, "[Desktop Entry]\nType=Application\nName=Demo\nExec=/usr/bin/demo\n").unwrap();
+        let desk_s = desk.display().to_string();
+        assert_eq!(tail(&open_command_decide(OpenPlatform::Linux, &desk_s, true, false).unwrap()), ("gio".into(), vec!["launch".into(), desk_s.clone()]));
+        assert_eq!(tail(&open_command_decide(OpenPlatform::Linux, &desk_s, false, false).unwrap()), ("xdg-open".into(), vec![desk_s.clone()]));
+        assert_eq!(tail(&open_command_decide(OpenPlatform::Linux, &doc_s, true, false).unwrap()), ("xdg-open".into(), vec![doc_s.clone()]));
+        // Linux：macOS 风格的 .app 也按普通目录走 xdg-open。
+        assert_eq!(tail(&open_command_decide(OpenPlatform::Linux, &app_s, true, false).unwrap()), ("xdg-open".into(), vec![app_s.clone()]));
+        // 空目标 → 中文 Err。
+        assert!(open_command_for(OpenPlatform::Linux, "  ", true).is_err());
+        assert!(open_command_for(OpenPlatform::Macos, "", false).is_err());
+        // 可执行的普通文件（不是 .app / .desktop）：直接执行它自己，工作目录取它所在目录。
+        let script = root.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        make_exec(&script);
+        let (prog, args, dir) = open_command_decide(OpenPlatform::Linux, &script.display().to_string(), true, true).unwrap();
+        assert_eq!(prog, script.display().to_string());
+        assert!(args.is_empty());
+        assert_eq!(dir.as_deref(), Some(root.display().to_string().as_str()));
+        let (prog, _, _) = open_command_decide(OpenPlatform::Macos, &script.display().to_string(), false, true).unwrap();
+        assert_eq!(prog, script.display().to_string());
+        // 真实文件系统这条路在 Unix 上再走一遍：目录 / 无执行位 .desktop 交给系统打开器，可执行 .sh 直接起自己。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(tail(&open_command_for(OpenPlatform::Macos, &app_s, false).unwrap()), ("open".into(), vec!["--".into(), app_s.clone()]));
+            std::fs::set_permissions(&desk, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&doc, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(tail(&open_command_for(OpenPlatform::Macos, &doc_s, false).unwrap()), ("open".into(), vec!["--".into(), doc_s.clone()]));
+            assert_eq!(tail(&open_command_for(OpenPlatform::Linux, &desk_s, true).unwrap()), ("gio".into(), vec!["launch".into(), desk_s.clone()]));
+            assert_eq!(tail(&open_command_for(OpenPlatform::Linux, &desk_s, false).unwrap()), ("xdg-open".into(), vec![desk_s.clone()]));
+            assert_eq!(tail(&open_command_for(OpenPlatform::Linux, &doc_s, true).unwrap()), ("xdg-open".into(), vec![doc_s.clone()]));
+            assert_eq!(tail(&open_command_for(OpenPlatform::Linux, &app_s, true).unwrap()), ("xdg-open".into(), vec![app_s.clone()]));
+            let (prog, args, dir) = open_command_for(OpenPlatform::Linux, &script.display().to_string(), true).unwrap();
+            assert_eq!(prog, script.display().to_string());
+            assert!(args.is_empty());
+            assert_eq!(dir.as_deref(), Some(root.display().to_string().as_str()));
+            let (prog, _, _) = open_command_for(OpenPlatform::Macos, &script.display().to_string(), false).unwrap();
+            assert_eq!(prog, script.display().to_string());
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unix_manual_target_validation_rules() {
+        let root = tmp_app_dir("unixmanual");
+        let app = root.join("Demo.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let dir_s = root.join("plain.dir");
+        std::fs::create_dir_all(&dir_s).unwrap();
+        let script = root.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let desk = root.join("demo.desktop");
+        std::fs::write(&desk, "[Desktop Entry]\nType=Application\nName=Demo\nExec=/usr/bin/demo\n").unwrap();
+        let txt = root.join("notes.txt");
+        std::fs::write(&txt, "x").unwrap();
+        let s = |p: &Path| p.display().to_string();
+        // macOS：收 .app 目录 / .sh / 可执行文件；普通目录、非可执行 .txt 不收。
+        assert!(validate_unix_manual_target(&s(&app), UnixPlatform::Macos, false).is_ok());
+        assert!(validate_unix_manual_target(&s(&script), UnixPlatform::Macos, false).is_ok());
+        assert!(validate_unix_manual_target(&s(&txt), UnixPlatform::Macos, true).is_ok(), "有执行位就收");
+        assert!(validate_unix_manual_target(&s(&txt), UnixPlatform::Macos, false).is_err());
+        assert!(validate_unix_manual_target(&s(&dir_s), UnixPlatform::Macos, true).unwrap_err().contains("这不是一个文件"));
+        // Linux：收 .desktop / 可执行文件；.app 目录、.sh 无执行位、普通目录都不收。
+        assert!(validate_unix_manual_target(&s(&desk), UnixPlatform::Linux, false).is_ok());
+        assert!(validate_unix_manual_target(&s(&txt), UnixPlatform::Linux, true).is_ok());
+        assert!(validate_unix_manual_target(&s(&script), UnixPlatform::Linux, false).is_err());
+        assert!(validate_unix_manual_target(&s(&txt), UnixPlatform::Linux, false).is_err());
+        assert!(validate_unix_manual_target(&s(&app), UnixPlatform::Linux, false).unwrap_err().contains("只收"));
+        assert!(validate_unix_manual_target(&s(&dir_s), UnixPlatform::Linux, true).unwrap_err().contains("这不是一个文件"));
+        // 两条平台共有：相对路径 / 不存在 → 中文 Err。
+        for plat in [UnixPlatform::Macos, UnixPlatform::Linux] {
+            assert!(validate_unix_manual_target("relative/app", plat, true).unwrap_err().contains("要给完整路径"));
+            assert!(validate_unix_manual_target(&s(&root.join("gone.app")), plat, false).unwrap_err().contains("找不到这个文件"));
+            assert!(validate_unix_manual_target(&s(&txt), plat, false).unwrap_err().contains("只收"));
+        }
+        // .app 目录名以 .app 结尾但其实是普通文件：macOS 也收（按可执行 / 扩展名规则）。
+        std::fs::remove_dir_all(&root).ok();
+    }
+
 }

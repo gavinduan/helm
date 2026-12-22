@@ -137,10 +137,19 @@ fn strip_verbatim(p: &Path) -> PathBuf {
     }
 }
 
+/// 用户主目录（v0.99）：Windows 是 USERPROFILE；macOS / Linux 是 HOME（USERPROFILE 不存在）。
+/// 参数级规则里的 ~/...、文件工具的 ~ 展开都走这里，不能只认 Windows 的环境变量。
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
 fn expand_home(s: &str) -> PathBuf {
     if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        if let Some(h) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(h).join(rest);
+        if let Some(h) = home_dir() {
+            return h.join(rest);
         }
     }
     PathBuf::from(s)
@@ -162,8 +171,8 @@ pub fn norm_for_rule(raw: &str) -> String {
 
 fn expand_home_str(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        if let Some(h) = std::env::var("USERPROFILE").ok() {
-            return format!("{}/{}", h.replace('\\', "/"), rest.replace('\\', "/"));
+        if let Some(h) = home_dir() {
+            return format!("{}/{}", h.to_string_lossy().replace('\\', "/"), rest.replace('\\', "/"));
         }
     }
     s.to_string()
@@ -299,8 +308,7 @@ pub fn remove_root(db: &Db, raw: &str) -> Result<Vec<RootInfo>, String> {
 /// 设置页的快捷添加：文档 / 桌面 / 下载（只返回真的存在的）。
 pub fn suggest_roots() -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let home = PathBuf::from(home);
+    if let Some(home) = home_dir() {
         for name in ["Documents", "Desktop", "Downloads"] {
             let p = home.join(name);
             if p.is_dir() {

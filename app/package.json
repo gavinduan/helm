@@ -3,7 +3,7 @@
   "private": true,
   "license": "MIT",
   "author": "GavinDuan",
-  "version": "0.98.0",
+  "version": "0.99.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

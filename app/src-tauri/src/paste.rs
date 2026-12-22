@@ -116,7 +116,9 @@ fn position_at_cursor(win: &tauri::WebviewWindow) {
 pub fn info(app: &AppHandle) -> OpenInfo {
     let st = app.state::<Paste>();
     let g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
-    OpenInfo { title: g.title.clone(), supported: cfg!(windows) }
+    // v0.99：Unix 也走系统工具实现快速粘贴（macOS 用 osascript / System Events，Linux 用 xdotool / wtype）。
+    // 能不能真的贴进去取决于那些工具与权限；失败时 deliver 会给出原因，剪贴板仍会写回。
+    OpenInfo { title: g.title.clone(), supported: cfg!(any(windows, target_os = "macos", target_os = "linux")) }
 }
 
 /// 记下用户选了哪条（纯状态转换，单独拎出来给单测；运行时入口是 accept_async，
@@ -159,9 +161,15 @@ pub fn accept_async(app: &AppHandle, id: i64) -> Result<(), String> {
         if !st.open {
             return Err("面板已经收起，这条没有粘贴".into());
         }
+        // Windows：没记住目标窗口句柄就没法还焦点，直接拒绝（面板保持打开，可以重来）。
+        // Unix：句柄可能本来就拿不到（既没有 xdotool、也没拿到 macOS 的辅助功能权限时 foreground() 是 None），
+        // 用 0 表示「没有具体窗口」继续走：仍写回剪贴板并尝试注入按键，按键发给当时的前台窗口。
+        #[cfg(windows)]
         let Some(h) = st.target else {
             return Err("没记住要粘贴到哪个窗口（请先点一下目标窗口再按 Ctrl+Shift+V）".into());
         };
+        #[cfg(not(windows))]
+        let h = st.target.unwrap_or(0);
         st.open = false;
         st.shown_at = None;
         st.target = None;
@@ -187,8 +195,20 @@ pub fn accept_async(app: &AppHandle, id: i64) -> Result<(), String> {
 /// 监听不会把这条顶到最上面，也不会多产生一条历史）。
 fn deliver(app: &AppHandle, hwnd: isize, target_title: &str, id: i64) -> Result<(), String> {
     let db = &app.state::<crate::AppState>().db;
-    if let Err(e) = win::focus(hwnd) {
-        return Err(format!("没把焦点还给「{target_title}」：{e}。剪贴板没有改动。"));
+    #[cfg(windows)]
+    {
+        if let Err(e) = win::focus(hwnd) {
+            return Err(format!("没把焦点还给「{target_title}」：{e}。剪贴板没有改动。"));
+        }
+    }
+    // Unix 下切焦点常常做不到（Wayland 里 xdotool 基本管不到原生窗口，macOS 可能要辅助功能权限）。
+    // 做不到不等于这次粘贴没戏：面板已经藏起，按键会发给此刻的前台窗口；
+    // 所以只记一笔日志，仍写回剪贴板并尝试注入按键。
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = win::focus(hwnd) {
+            eprintln!("[helm] 快速粘贴：没能把焦点还给「{target_title}」（{e}），继续写回剪贴板并尝试粘贴");
+        }
     }
     // 给目标窗口一点时间把焦点切回来（有的应用在 WM_ACTIVATE 里重建输入焦点）。
     std::thread::sleep(std::time::Duration::from_millis(90));
@@ -198,9 +218,18 @@ fn deliver(app: &AppHandle, hwnd: isize, target_title: &str, id: i64) -> Result<
     // 再等一下：WebView2 / 编辑器粘贴时常先问一次剪贴板格式。
     std::thread::sleep(std::time::Duration::from_millis(100));
     if let Err(e) = win::send_paste() {
-        return Err(format!("内容已经放回剪贴板，但模拟 Ctrl+V 失败：{e}。可以手动按一次 Ctrl+V。"));
+        return Err(format!(
+            "内容已经放回剪贴板，但模拟 {} 失败：{e}。可以手动按一次 {}。",
+            mod_key(),
+            mod_key()
+        ));
     }
     Ok(())
+}
+
+/// 模拟粘贴用的组合键在界面提示里的写法：macOS 是 ⌘V，其余是 Ctrl+V。
+fn mod_key() -> &'static str {
+    if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }
 }
 
 /// 建常驻面板窗（应用启动时调一次）。隐藏、无边框、置顶、不占任务栏、不进 Alt+Tab。
@@ -391,14 +420,253 @@ mod win {
     }
 }
 
+/// 解析 xdotool getmouselocation 的输出，取出鼠标坐标：
+/// 带 --shell 是「X=880 Y=443 SCREEN=0 WINDOW=…」；不带是「x:880 y:443 screen:0 window:…」。两种都认。
+/// 纯函数放在跨平台位置（Linux 的 cursor_pos 用它；Windows / macOS 单测也能跑它）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mouse_location(out: &str) -> Option<(i32, i32)> {
+    fn pick(out: &str, key: &str) -> Option<i32> {
+        out.split_whitespace().find_map(|tok| tok.strip_prefix(key)?.parse::<i32>().ok())
+    }
+    if let (Some(x), Some(y)) = (pick(out, "X="), pick(out, "Y=")) {
+        return Some((x, y));
+    }
+    match (pick(out, "x:"), pick(out, "y:")) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- macOS / Linux（系统命令行工具，v0.99）
+
+/// Unix 没有 Win32 的窗口句柄 / 键盘事件：这里全部借系统自带的命令行工具完成
+/// （macOS：osascript；Linux：xdotool、wtype）。不新增 crate 依赖，缺工具 / 没权限时返回中文原因。
+///
+/// 与 Windows 的差别只在「能拿到多少上下文」：
+/// - macOS 拿前台应用名 / 鼠标位置都要额外权限，这里 foreground() 固定 None、面板居中；
+/// - Linux（X11）用 xdotool 拿前台窗口、标题、鼠标位置，X11 下体验和 Windows 接近；
+///   Wayland 原生窗口 xdotool 看不到，foreground() 为 None，面板居中，粘贴交给 wtype。
+/// deliver 在 Unix 上容忍 focus 失败：照样写回剪贴板并尝试粘贴。
 #[cfg(not(windows))]
 mod win {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use std::process::{Command, Stdio};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use std::time::{Duration, Instant};
+
+    /// 跑一个短命令：stdin 关掉、stdout / stderr 收回来，最多等 timeout，超时杀掉。
+    /// 退出码 0 返回 stdout 文本；失败返回 stderr 首行（没有就给退出码）或「启动失败：…」。
+    /// osascript 首次申请权限、xdotool --sync 等窗口激活都可能慢，所以每个调用点都给了上限，
+    /// 不至于把 deliver 的后台线程永久卡住。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn run(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("启动失败：{e}"))?;
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("等待超时".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if msg.is_empty() {
+                Err(format!("退出码 {}", status.code().unwrap_or(-1)))
+            } else {
+                Err(msg.lines().next().unwrap_or_default().to_string())
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ macOS
+
+    /// macOS：不区分具体窗口，统一没有句柄（面板居中，不显示「记住了哪个窗口」）。
+    #[cfg(target_os = "macos")]
     pub fn foreground() -> Option<isize> { None }
+    #[cfg(target_os = "macos")]
     pub fn title(_h: isize) -> String { String::new() }
+    #[cfg(target_os = "macos")]
     pub fn cursor_pos() -> Option<(i32, i32)> { None }
+    #[cfg(target_os = "macos")]
     pub fn monitor_rect_at(_px: i32, _py: i32) -> Option<(i32, i32, i32, i32)> { None }
-    pub fn focus(_h: isize) -> Result<(), String> { Err("快速粘贴目前只支持 Windows".into()) }
-    pub fn send_paste() -> Result<(), String> { Err("快速粘贴目前只支持 Windows".into()) }
+
+    /// 没有记住具体窗口，也就没有焦点可还：面板藏起后按键发给当前前台应用（通常就是唤起面板前的那个）。
+    #[cfg(target_os = "macos")]
+    pub fn focus(_h: isize) -> Result<(), String> { Ok(()) }
+
+    /// 用 System Events 注入一次 ⌘V。
+    /// 需要「系统设置 → 隐私与安全性 → 辅助功能」里放行 Helm（或承载它的终端 / osascript）；
+    /// 没放行时 osascript 会非 0 退出（或弹一次系统授权框），这里把原因带回去。
+    #[cfg(target_os = "macos")]
+    pub fn send_paste() -> Result<(), String> {
+        let mut cmd = Command::new("osascript");
+        cmd.args(["-e", r#"tell application "System Events" to keystroke "v" using command down"#]);
+        run(cmd, Duration::from_secs(5)).map(|_| ()).map_err(|e| {
+            format!("osascript 模拟 ⌘V 失败（首次使用请在「系统设置 → 隐私与安全性 → 辅助功能」里允许 Helm / osascript）：{e}")
+        })
+    }
+
+    // ------------------------------------------------------------ Linux
+
+    #[cfg(target_os = "linux")]
+    fn wayland() -> bool {
+        std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
+    }
+
+    /// 在 PATH 里找可执行文件（等价 command -v，不必为探测起 shell）。
+    #[cfg(target_os = "linux")]
+    fn which(tool: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(path) = std::env::var_os("PATH") else { return false };
+        std::env::split_paths(&path).any(|dir| {
+            let p = dir.join(tool);
+            match std::fs::metadata(&p) {
+                Ok(m) => m.is_file() && (m.permissions().mode() & 0o111 != 0),
+                Err(_) => false,
+            }
+        })
+    }
+
+    /// 记下唤起面板之前的前台窗口（X11 窗口 id）。靠 xdotool：先 getactivewindow，
+    /// 个别窗口管理器不给 _NET_ACTIVE_WINDOW 时退到 getwindowfocus（输入焦点所在窗口）。
+    /// 没装 xdotool 或纯 Wayland 原生窗口 → None（面板居中，粘贴仍会尝试）。
+    #[cfg(target_os = "linux")]
+    pub fn foreground() -> Option<isize> {
+        if !which("xdotool") {
+            return None;
+        }
+        for sub in ["getactivewindow", "getwindowfocus"] {
+            let mut cmd = Command::new("xdotool");
+            cmd.arg(sub);
+            let Ok(out) = run(cmd, Duration::from_millis(700)) else { continue };
+            let s = out.trim();
+            // 一般是十进制窗口 id；个别版本 / 包装脚本会给 0x 十六进制，都认。
+            let id = if let Some(hex) = s.strip_prefix("0x") {
+                isize::from_str_radix(hex, 16).ok()
+            } else {
+                s.parse::<isize>().ok()
+            };
+            if let Some(id) = id {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// 目标窗口标题（只给面板当上下文提示）。拿不到就空串，不报错。
+    #[cfg(target_os = "linux")]
+    pub fn title(h: isize) -> String {
+        if h <= 0 || !which("xdotool") {
+            return String::new();
+        }
+        let mut cmd = Command::new("xdotool");
+        cmd.args(["getwindowname", &h.to_string()]);
+        match run(cmd, Duration::from_millis(700)) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// 鼠标当前位置（物理像素；X11 的根窗口坐标）。拿不到返回 None，由 position_at_cursor 退回居中。
+    #[cfg(target_os = "linux")]
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        if !which("xdotool") {
+            return None;
+        }
+        let mut cmd = Command::new("xdotool");
+        cmd.args(["getmouselocation", "--shell"]);
+        let out = run(cmd, Duration::from_millis(700)).ok()?;
+        super::parse_mouse_location(&out)
+    }
+
+    /// 显示器矩形在 Unix 上不做探测（Wayland 下没有统一办法）：返回 None，面板放到主屏中央。
+    #[cfg(target_os = "linux")]
+    pub fn monitor_rect_at(_px: i32, _py: i32) -> Option<(i32, i32, i32, i32)> { None }
+
+    /// 把焦点还给目标窗口：xdotool windowactivate --sync <id>。
+    /// h <= 0 表示唤起时就没记到窗口（Wayland 原生 / 没装 xdotool）：没有可还的焦点，直接 Ok，
+    /// 面板已经藏起，接下来的按键会发给此刻的前台窗口。
+    /// 有 id 但 xdotool 不在、或 windowactivate 失败（Wayland 下很常见）时返回 Err；
+    /// deliver 在 Unix 上会记日志后继续写回 + 尝试粘贴，不中止。
+    #[cfg(target_os = "linux")]
+    pub fn focus(h: isize) -> Result<(), String> {
+        if h <= 0 {
+            return Ok(());
+        }
+        if !which("xdotool") {
+            return Err("快速粘贴在 Linux 上需要 xdotool（X11）".into());
+        }
+        let mut cmd = Command::new("xdotool");
+        cmd.args(["windowactivate", "--sync", &h.to_string()]);
+        run(cmd, Duration::from_millis(900))
+            .map(|_| ())
+            .map_err(|e| format!("xdotool windowactivate 没成功（Wayland 下通常管不到 X11 以外的窗口）：{e}"))
+    }
+
+    /// 注入一次 Ctrl+V。两条路：
+    /// - wtype：走 wlroots 系的 virtual-keyboard 协议，能贴进 Wayland 原生窗口（Sway / Hyprland 等）；
+    /// - xdotool：走 X11 XTEST，对 X11 应用与 XWayland 窗口有效。
+    /// Wayland 会话（WAYLAND_DISPLAY 有值）先试 wtype；否则先试 xdotool。第一条失败会再试另一条。
+    #[cfg(target_os = "linux")]
+    pub fn send_paste() -> Result<(), String> {
+        let has_x = which("xdotool");
+        let has_w = which("wtype");
+        if !has_x && !has_w {
+            return Err("快速粘贴在 Linux 上需要 xdotool（X11）或 wtype（Wayland），当前两个都没找到".into());
+        }
+        let mut order: Vec<&str> = Vec::new();
+        if wayland() {
+            if has_w { order.push("wtype"); }
+            if has_x { order.push("xdotool"); }
+        } else {
+            if has_x { order.push("xdotool"); }
+            if has_w { order.push("wtype"); }
+        }
+        let mut errors: Vec<String> = Vec::new();
+        for tool in order {
+            let mut cmd = Command::new(tool);
+            if tool == "wtype" {
+                // -M ctrl 按下 Ctrl → 敲 v → -m ctrl 松开；修饰键由 wtype 自己补齐按下 / 抬起。
+                cmd.args(["-M", "ctrl", "v", "-m", "ctrl"]);
+            } else {
+                cmd.args(["key", "--clearmodifiers", "ctrl+v"]);
+            }
+            match run(cmd, Duration::from_millis(900)) {
+                Ok(_) => return Ok(()),
+                Err(e) => errors.push(format!("{tool}：{e}")),
+            }
+        }
+        Err(format!("模拟 Ctrl+V 失败（{}）", errors.join("；")))
+    }
+
+    // ------------------------------------------------------------ 其它非 Windows 系统
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn foreground() -> Option<isize> { None }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn title(_h: isize) -> String { String::new() }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn cursor_pos() -> Option<(i32, i32)> { None }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn monitor_rect_at(_px: i32, _py: i32) -> Option<(i32, i32, i32, i32)> { None }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn focus(_h: isize) -> Result<(), String> { Err("快速粘贴目前只支持 Windows、macOS 与 Linux".into()) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn send_paste() -> Result<(), String> { Err("快速粘贴目前只支持 Windows、macOS 与 Linux".into()) }
 }
 
 #[cfg(test)]
@@ -422,5 +690,36 @@ mod tests {
         let mut cur = None;
         assert!(pick(&mut cur, 0, true).is_err());
         assert_eq!(cur, None);
+    }
+
+    #[test]
+    fn xdotool_mouse_location_is_parsed_in_both_formats() {
+        // --shell 格式（Linux 的 cursor_pos 固定加 --shell）。
+        assert_eq!(
+            parse_mouse_location("X=880\nY=443\nSCREEN=0\nWINDOW=16777250\n"),
+            Some((880, 443))
+        );
+        // 新版 xdotool 把 --shell 输出写成一行一项，带不带换行 / 顺序变了都要认。
+        assert_eq!(parse_mouse_location("Y=443 X=880 SCREEN=0 WINDOW=16777250"), Some((880, 443)));
+        // 不带 --shell 的人类可读格式也认（xdotool getmouselocation 的默认输出）。
+        assert_eq!(
+            parse_mouse_location("x:1920 y:12 screen:0 window:16777250"),
+            Some((1920, 12))
+        );
+        // 多显示器副屏常见的负坐标（主屏左边 / 上边的屏幕）。
+        assert_eq!(parse_mouse_location("X=-1920 Y=-5 SCREEN=1 WINDOW=1"), Some((-1920, -5)));
+        // 缺一个轴 / 非数字 / 空输出都当拿不到（面板退回居中）。
+        assert_eq!(parse_mouse_location("X=880 SCREEN=0"), None);
+        assert_eq!(parse_mouse_location("X=abc Y=443"), None);
+        assert_eq!(parse_mouse_location(""), None);
+    }
+
+    #[test]
+    fn key_hint_follows_platform() {
+        // 失败提示里告诉用户「手动按一次什么」：Windows / Linux 是 Ctrl+V，macOS 是 ⌘V。
+        #[cfg(target_os = "macos")]
+        assert_eq!(mod_key(), "⌘V");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(mod_key(), "Ctrl+V");
     }
 }

@@ -427,8 +427,17 @@ fn base_command(cmd: &str) -> Command {
     }
     #[cfg(not(windows))]
     {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("sh");
         c.arg("-c").arg(cmd);
+        // 让子进程自成进程组（pgid = pid）：超时 / 停下后台任务时，kill_tree 用
+        // kill(-pid) 把 sh 以及它起的整棵进程树一起结束，而不是只杀掉 sh 本身。
+        unsafe {
+            c.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
         c
     }
 }
@@ -512,7 +521,17 @@ fn kill_tree(pid: u32) {
     let _ = c.status();
 }
 #[cfg(not(windows))]
-fn kill_tree(_pid: u32) {}
+fn kill_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let p = pid as libc::pid_t;
+    unsafe {
+        // 先整组（base_command 里 setpgid 让子进程自成进程组），再补一枪进程本身。
+        libc::kill(-p, libc::SIGKILL);
+        libc::kill(p, libc::SIGKILL);
+    }
+}
 
 // ---------------------------------------------------------------- shell.run
 
@@ -683,9 +702,24 @@ fn process_created(pid: u32) -> Option<u64> {
         Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
     }
 }
+/// 读一个后台进程的创建时间（Unix 下作为「同一 PID 没被复用」的凭据）：
+/// Linux 读 /proc/<pid>/stat 的 starttime（开机后的时钟滴答数）；macOS 没有 /proc，返回 None（只看进程在不在）。
 #[cfg(not(windows))]
-fn process_created(_pid: u32) -> Option<u64> {
-    None
+fn process_created(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // 格式：pid (comm) state ppid ...；comm 可能含空格与括号，从最后一个 ')' 之后切。
+        let close = raw.rfind(')')?;
+        let rest = raw.get(close + 1..)?.trim();
+        // rest 的第 0 项 = state（字段 3），所以字段 22（starttime）是 rest 的第 19 项。
+        rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// 探测一个不在内存表里的后台进程现在什么样。
@@ -733,8 +767,43 @@ fn probe_process(pid: u32, expect_created: Option<u64>) -> ProcProbe {
     }
 }
 #[cfg(not(windows))]
-fn probe_process(_pid: u32, _expect_created: Option<u64>) -> ProcProbe {
-    ProcProbe::Gone
+fn probe_process(pid: u32, expect_created: Option<u64>) -> ProcProbe {
+    if pid == 0 {
+        return ProcProbe::Gone;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/<pid>/stat 能同时给出「还在不在」「是不是僵尸」「启动时间对不对」。
+        if let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(close) = raw.rfind(')') {
+                let rest = raw.get(close + 1..).unwrap_or("").trim();
+                let mut it = rest.split_whitespace();
+                let state = it.next().unwrap_or("");
+                // 字段 22（starttime）是 rest 的第 19 项（从 0 数）。
+                if let (Some(expect), Some(real)) = (expect_created, rest.split_whitespace().nth(19).and_then(|s| s.parse::<u64>().ok())) {
+                    if expect != real {
+                        return ProcProbe::Gone;
+                    }
+                }
+                if state == "Z" || state == "X" || state == "x" {
+                    // 已退出、等父进程收尸的僵尸：不是还在跑。
+                    return ProcProbe::Exited(None);
+                }
+                return ProcProbe::Running;
+            }
+        }
+        // 读不到：退回 kill(0) 判断在不在（权限不足 EPERM 也算在）。
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        return if alive { ProcProbe::Running } else { ProcProbe::Gone };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expect_created;
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if alive { ProcProbe::Running } else { ProcProbe::Gone }
+    }
 }
 
 /// 把重启前留下的 jobs/<id>.json 认回内存表（只在本次进程还没见过它时加进去）。
