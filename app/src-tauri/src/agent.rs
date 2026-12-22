@@ -10571,6 +10571,24 @@ fn tmp(name: &str) -> Db {
 
     fn mcp_mock_db(db: &Db, name: &str) {
         crate::mcp::save(db, &json!({"name": name, "command": mcp_node(), "args": [mcp_mock()]})).unwrap();
+        // 起一次测试桩并确认握手成功。冷启动的 runner 上 node 第一次启动偶尔很慢（>10s 握手超时），
+        // 失败会被 ensure_catalog 缓存 FAIL_TTL(20s)，后面的 resolve_spec / 调用就全都看不到工具了。
+        // 这里先连上再返回；没连上就丢掉失败缓存重试，最后仍失败才 panic 并带上真实错误。
+        let mut last = String::new();
+        for attempt in 0..3 {
+            let views = crate::mcp::list_servers(db);
+            if let Some(v) = views.iter().find(|v| v.name == name) {
+                if v.ok {
+                    return;
+                }
+                last = v.error.clone().unwrap_or_default();
+            }
+            if attempt < 2 {
+                let _ = crate::mcp::test_server(db, name);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        panic!("MCP 测试桩「{name}」握手失败：{last}");
     }
 
     fn search_names(db: &Db, id: i64, intent: &str) -> Vec<String> {

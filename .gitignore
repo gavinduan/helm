@@ -19,3 +19,4 @@ app/src-tauri/gen/schemas/
 .DS_Store
 Thumbs.db
 *.swp
+app/src-tauri/%SystemDrive%/
