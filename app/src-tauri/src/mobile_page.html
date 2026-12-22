@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0f12">
+<title>Helm 手机看板</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.png">
+<style>
+:root { color-scheme: dark; --bg:#0d0f12; --panel:#15191e; --line:#252b33; --text:#e8ecef; --muted:#8b96a3; --faint:#5c6672; --lime:#b8e986; --amber:#f2b866; --red:#ef7a6d; --cyan:#6fd3d8; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+.wrap { max-width: 520px; margin: 0 auto; padding: 18px 16px calc(28px + env(safe-area-inset-bottom)); }
+header { display: flex; align-items: center; gap: 10px; margin: 6px 0 16px; }
+header .logo { width: 30px; height: 30px; border-radius: 9px; display: block; }
+header b { font-size: 17px; font-weight: 600; letter-spacing: 0.3px; }
+header .day { margin-left: auto; font: 12px ui-monospace, Consolas, monospace; color: var(--muted); }
+.refresh { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px; padding: 7px 11px; font-size: 13px; }
+.refresh:active { opacity: 0.7; }
+.sec { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 14px 15px; margin-bottom: 12px; }
+.sec h2 { margin: 0 0 9px; font-size: 12px; font-weight: 600; letter-spacing: 1.2px; color: var(--muted); display: flex; align-items: baseline; gap: 8px; }
+.sec h2 small { font-weight: 400; letter-spacing: 0; color: var(--faint); font-size: 11.5px; }
+.focus { display: flex; align-items: baseline; gap: 10px; }
+.focus .big { font: 200 34px/1 ui-monospace, Consolas, monospace; color: var(--lime); }
+.focus .big.idle { color: var(--muted); font-size: 22px; }
+.focus .sub { color: var(--muted); font-size: 12.5px; }
+.badge { display: inline-block; font-size: 11px; border-radius: 6px; padding: 1px 6px; border: 1px solid var(--line); color: var(--muted); }
+.badge.live { color: var(--lime); border-color: rgba(184,233,134,0.4); }
+.badge.late { color: var(--amber); border-color: rgba(242,184,102,0.45); }
+.badge.hi { color: var(--red); border-color: rgba(239,122,109,0.45); }
+ul { list-style: none; margin: 0; padding: 0; }
+li { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid rgba(255,255,255,0.045); }
+li:first-child { border-top: 0; }
+li .t { flex: 1; min-width: 0; word-break: break-word; }
+li .m { font: 11.5px ui-monospace, Consolas, monospace; color: var(--muted); white-space: nowrap; padding-top: 2px; }
+li.todo .dot { flex: none; width: 15px; height: 15px; margin-top: 4px; border-radius: 5px; border: 1.5px solid var(--faint); }
+li.todo.overdue .dot { border-color: var(--amber); }
+li.ev .bar { flex: none; width: 3px; border-radius: 2px; background: var(--cyan); margin: 3px 2px; min-height: 18px; align-self: stretch; }
+li.ev.personal .bar { background: var(--lime); }
+li.ev.reminder .bar { background: var(--amber); }
+.ev .n { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+.note .t { font-weight: 500; }
+.note .p { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; word-break: break-word; }
+.empty { color: var(--faint); font-size: 13px; padding: 2px 0; }
+.err { background: rgba(239,122,109,0.12); border: 1px solid rgba(239,122,109,0.4); color: #ffd6d0; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; font-size: 13.5px; }
+.err[hidden] { display: none; }
+footer { color: var(--faint); font-size: 11.5px; text-align: center; margin-top: 14px; line-height: 1.8; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img class="logo" src="/icon.png" alt="">
+    <b>Helm</b>
+    <span class="day" id="day"></span>
+    <button class="refresh" id="refresh" type="button">刷新</button>
+  </header>
+  <div class="err" id="err" hidden></div>
+  <section class="sec" id="s-focus">
+    <h2>今日专注 <small>只读 · 在电脑上开始 / 暂停</small></h2>
+    <div class="focus">
+      <span class="big" id="f-big">—</span>
+      <span class="sub" id="f-sub"></span>
+    </div>
+  </section>
+  <section class="sec">
+    <h2>今天待办 <small id="todo-sub"></small></h2>
+    <ul id="todos"></ul>
+    <div class="empty" id="todo-empty">今天没有到期或逾期的待办。</div>
+  </section>
+  <section class="sec">
+    <h2>接下来 3 天 <small>日程</small></h2>
+    <ul id="events"></ul>
+    <div class="empty" id="ev-empty">这 3 天没有日程。</div>
+  </section>
+  <section class="sec">
+    <h2>最近速记 <small>标题与开头 · 全文在电脑上看</small></h2>
+    <ul id="notes"></ul>
+    <div class="empty" id="note-empty">还没有速记。</div>
+  </section>
+  <footer>
+    <div id="foot">每次打开现查电脑上的 Helm 数据库</div>
+  </footer>
+</div>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var timer = null;
+  var busy = false;
+
+  function token() {
+    var h = String(location.hash || "").replace(/^#/, "");
+    var m = /(?:^|&)t=([^&]+)/.exec(h);
+    if (m) return decodeURIComponent(m[1]);
+    var q = /[?&]token=([^&]+)/.exec(location.search);
+    return q ? decodeURIComponent(q[1]) : "";
+  }
+  function pad(n) { return n < 10 ? "0" + n : "" + n; }
+  function hm(ms) { var d = new Date(ms); return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
+  function md(ms) { var d = new Date(ms); return (d.getMonth() + 1) + "月" + d.getDate() + "日"; }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function show(id, on) { $(id).hidden = !on; }
+  function fail(msg) { $("err").textContent = msg; $("err").hidden = false; }
+
+  function render(s) {
+    $("day").textContent = s.day || "";
+    var f = s.focus || {};
+    if (f.running) {
+      $("f-big").textContent = (f.left_min || 1) + " 分钟";
+      $("f-big").className = "big";
+      $("f-sub").textContent = "这一轮专注还剩约 " + (f.left_min || 1) + " 分钟";
+    } else if (f.rounds > 0) {
+      $("f-big").textContent = f.rounds + " 轮 · " + f.minutes + " 分钟";
+      $("f-big").className = "big idle";
+      $("f-sub").textContent = "今天已完成的专注";
+    } else {
+      $("f-big").textContent = "还没开始";
+      $("f-big").className = "big idle";
+      $("f-sub").textContent = "今天还没有专注记录";
+    }
+
+    var tl = $("todos");
+    tl.textContent = "";
+    (s.todos || []).forEach(function (t) {
+      var li = el("li", "todo" + (t.overdue ? " overdue" : ""));
+      li.appendChild(el("span", "dot"));
+      var box = el("span", "t");
+      box.appendChild(document.createTextNode(t.title));
+      if (t.priority === 2) { box.appendChild(document.createTextNode(" ")); box.appendChild(el("span", "badge hi", "重要")); }
+      else if (t.priority === 0) { box.appendChild(document.createTextNode(" ")); box.appendChild(el("span", "badge", "低")); }
+      li.appendChild(box);
+      var right = t.overdue ? "逾期 · " + md(t.due_at) + " " + hm(t.due_at) : (t.due_at ? hm(t.due_at) : "");
+      li.appendChild(el("span", "m", right));
+      tl.appendChild(li);
+    });
+    show("todo-empty", !(s.todos || []).length);
+    var sub = [];
+    if (s.overdue > 0) sub.push("逾期 " + s.overdue);
+    if (s.unscheduled > 0) sub.push("没定日期 " + s.unscheduled + " 条（在电脑上看）");
+    $("todo-sub").textContent = sub.join(" · ");
+
+    var evl = $("events");
+    evl.textContent = "";
+    (s.events || []).forEach(function (e) {
+      var li = el("li", "ev " + (e.category || "work"));
+      li.appendChild(el("span", "bar"));
+      var box = el("span", "t");
+      box.appendChild(document.createTextNode(e.title));
+      if (e.note) box.appendChild(el("span", "n", e.note));
+      li.appendChild(box);
+      var when = e.all_day ? "全天 · " + md(e.start_at) : md(e.start_at) + " " + hm(e.start_at) + "–" + (new Date(e.end_at).toDateString() === new Date(e.start_at).toDateString() ? hm(e.end_at) : hm(e.end_at) + " 次日");
+      li.appendChild(el("span", "m", when));
+      evl.appendChild(li);
+    });
+    show("ev-empty", !(s.events || []).length);
+
+    var nl = $("notes");
+    nl.textContent = "";
+    (s.notes || []).forEach(function (n) {
+      var li = el("li", "note");
+      li.appendChild(el("span", "dot"));
+      var box = el("span", "t");
+      box.appendChild(el("span", "t", n.title));
+      box.appendChild(el("span", "p", n.preview || "（空）"));
+      li.appendChild(box);
+      li.appendChild(el("span", "m", md(n.updated_at)));
+      nl.appendChild(li);
+    });
+    show("note-empty", !(s.notes || []).length);
+
+    $("foot").textContent = "快照生成于 " + hm(s.generated_at) + " · 只读 · 每 20 秒自动刷新";
+  }
+
+  function load() {
+    if (busy) return;
+    var t = token();
+    if (!t) { fail("没带口令。请重新扫一下电脑上 设置 → 通用 → 手机看板 里的二维码。"); return; }
+    busy = true;
+    fetch("/api/snapshot", { headers: { "X-Helm-Token": t }, cache: "no-store" })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (!res.ok) { fail((res.body && res.body.error) || "读取失败，稍后再试"); return; }
+        $("err").hidden = true;
+        render(res.body);
+      })
+      .catch(function () { fail("连不上电脑上的 Helm——确认电脑醒着、Helm 开着、手机和电脑在同一个网络里。"); })
+      .then(function () { busy = false; });
+  }
+
+  $("refresh").addEventListener("click", load);
+  window.addEventListener("hashchange", load);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) load(); });
+  load();
+  timer = setInterval(function () { if (!document.hidden) load(); }, 20000);
+})();
+</script>
+</body>
+</html>

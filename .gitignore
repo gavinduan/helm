@@ -1,0 +1,19 @@
+# 依赖与构建产物（体积大、可重新生成，不进仓库）
+node_modules/
+dist/
+src-tauri/target/
+
+# 本地日志
+*.log
+
+# 本地打好的可执行文件与安装包（release exe / NSIS setup），由 npm run tauri build 重新生成
+/Helm.exe
+/Helm_*.exe
+*.pdb
+
+# 编辑器与系统杂物
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

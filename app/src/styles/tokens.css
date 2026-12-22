@@ -1,0 +1,198 @@
+/* Helm 设计 token —— 与 prototype/index.html 的 :root 一一对应。
+   原型是视觉权威；这里只做「同样的值 + 同样的名字」，
+   任何新 token 都必须先在 DESIGN.md 里出现。 */
+:root {
+  /* 深色是默认主题（不是「暗色模式」）；亮色是可选主题（v0.40）。
+     下面的颜色分两层：第一层是品牌 / 形状 token，第二层是主题层——
+     组件里凡是「深色专用」的底、叠层、文字强调色都引用第二层，
+     切主题只换变量，不换组件代码。 */
+  color-scheme: dark;
+  --bg: #05060a;
+  --bg2: #080a10;
+  --panel: rgba(255, 255, 255, 0.045);
+  --panel-2: rgba(255, 255, 255, 0.065);
+  --line: rgba(255, 255, 255, 0.075);
+  --line-2: rgba(255, 255, 255, 0.14);
+
+  --text: #eef2f6;
+  --muted: #9aa4b4;
+  --faint: #5f6979;
+
+  --lime: #c9ff63;
+  --lime-dim: rgba(201, 255, 99, 0.12);
+  --cyan: #6fe7ff;
+  /* 强调色按透明度铺底（tint / glow / 边框淡染）时用通道值：rgb(var(--amber-rgb) / 0.2)。
+     亮色下这些品牌色保持明亮（实心填充仍然用它），所以通道值两套主题相同。 */
+  --lime-rgb: 201 255 99;
+  --cyan-rgb: 111 231 255;
+  --amber-rgb: 255 196 107;
+  --red-rgb: 255 107 122;
+  --violet-rgb: 180 156 255;
+  --amber: #ffc46b;
+  --red: #ff6b7a;
+  --violet: #b49cff;
+
+  /* ── 主题层（v0.40）── */
+
+  /* 半透明叠层的基色：hover / 选中 / 分隔线 / 边框都是它按不同透明度铺出来。
+     深色下是白，亮色下是墨绿黑。用法：rgb(var(--tint-rgb) / 0.045)。 */
+  --tint-rgb: 255 255 255;
+  /* 浮层顶部 1px 内高光（box-shadow inset）。 */
+  --hi: rgba(255, 255, 255, 0.08);
+  /* 凹槽底：输入框 / 分段控件 / 搜索框，比所在面板再「陷进去」一层。 */
+  --well: rgba(0, 0, 0, 0.26);
+  /* 遮罩：模态 / 抽屉背后压暗（scrim），soft 只轻轻压一层、不挡背景内容。 */
+  --scrim: rgba(3, 4, 8, 0.45);
+  --scrim-soft: rgba(3, 4, 8, 0.27);
+  /* 大浮层（抽屉 / 模态 / 浮窗）的投影颜色。 */
+  --shadow-float: rgba(0, 0, 0, 0.6);
+
+  /* 品牌色上压的字 / 图标：深色近黑绿，亮色下仍是深色（实心底始终是亮青柠）。 */
+  --ink: #08120a;
+
+  /* 浮层底：标题栏 / 条 / 抽屉 / 模态 / 菜单 / 提示条。 */
+  --surface: rgba(10, 12, 18, 0.94);
+  --surface-2: rgba(8, 10, 15, 0.97);
+  --surface-solid: #0a0c12;
+  --surface-menu: rgba(10, 12, 18, 0.96);
+  --shell-glow-a: rgba(201, 255, 99, 0.055);
+  --shell-glow-b: rgba(111, 231, 255, 0.05);
+
+  /* 强调色做「文字」时的取值：深色下就是品牌色本身；
+     亮色下压暗保证在浅底上的可读性（--cyan/--amber/--red/--violet 保持明亮，
+     继续用于实心按钮、圆点、进度条这类「填充」）。 */
+  --accent-fg: var(--lime);
+  --cyan-fg: var(--cyan);
+  --amber-fg: var(--amber);
+  --red-fg: var(--red);
+  --violet-fg: var(--violet);
+  --focus-ring: rgba(201, 255, 99, 0.55);
+  /* 强调色做 1–2px 细线（选中框 / 日历分类色条 / 状态条）时的取值。 */
+  --accent-line: var(--lime);
+  /* 记忆「事件」类条目的珊瑚色，与红色预警区分开。 */
+  --coral-fg: #ff8f7a;
+  /* 「已完成 / 同步成功」的薄荷绿提示文字。 */
+  --ok-fg: rgba(160, 255, 210, 0.8);
+  /* 日历事件块在列上的底：比列底亮一档。 */
+  --event: rgba(24, 28, 36, 0.92);
+  /* 小控件的投影（按钮 / 小浮钮）；大浮层用 --shadow-float。 */
+  --shadow-card: rgba(0, 0, 0, 0.3);
+
+  --radius: 22px;
+  --shadow: 0 24px 70px rgba(0, 0, 0, 0.38);
+
+  --font: "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  --display: "Bahnschrift SemiLight", "Bahnschrift", "DIN Alternate", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+}
+
+/* ── 亮色主题（v0.40）──────────────────────────────────────────────
+   切换靠 <html data-theme="light">（prefs.theme 的「亮色」，或「跟随系统」且系统为浅色）。
+   只覆盖颜色 token：暖纸底 #f3f1e9 + 半透明白卡片 + 墨绿文字；
+   亮色不是简单反色：叠层从「白上加白」换成「纸上落墨」，浮层从炭黑换成暖白，
+   阴影变轻变暖，青柠只做填充，做文字时换成压暗的橄榄绿。 */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f3f1e9;
+  --bg2: #ece9df;
+  --panel: rgba(255, 255, 255, 0.72);
+  --panel-2: rgba(255, 255, 255, 0.9);
+  --line: rgba(20, 24, 16, 0.1);
+  --line-2: rgba(20, 24, 16, 0.2);
+
+  --text: #161b14;
+  --muted: #56604c;
+  --faint: #7d8672;
+
+  --lime-dim: rgba(92, 138, 10, 0.14);
+  /* 亮色下强调色的「淡染」改用压暗的通道值：明快的品牌色留着实心按钮、圆点、进度条，
+     铺成边框/底色时如果还是亮色，在白纸上几乎看不见。 */
+  --lime-rgb: 92 138 10;
+  --cyan-rgb: 14 127 150;
+  --amber-rgb: 196 110 20;
+  --red-rgb: 192 57 47;
+  --violet-rgb: 106 75 208;
+
+  --tint-rgb: 22 28 18;
+  --hi: rgba(255, 255, 255, 0.9);
+  --well: rgba(20, 24, 16, 0.07);
+  --scrim: rgba(24, 28, 20, 0.32);
+  --scrim-soft: rgba(24, 28, 20, 0.16);
+  --shadow-float: rgba(40, 50, 30, 0.24);
+
+  --ink: #08120a;
+
+  --surface: rgba(252, 251, 247, 0.94);
+  --surface-2: rgba(252, 251, 247, 0.97);
+  --surface-solid: #fcfbf7;
+  --surface-menu: rgba(252, 251, 247, 0.98);
+  --shell-glow-a: rgba(150, 200, 40, 0.16);
+  --shell-glow-b: rgba(14, 127, 150, 0.09);
+
+  --accent-fg: #3f6b00;
+  --cyan-fg: #0b6e82;
+  --amber-fg: #9a4f05;
+  --red-fg: #b83228;
+  --violet-fg: #5d3ec4;
+  --focus-ring: rgba(63, 107, 0, 0.65);
+  --accent-line: #6a9a10;
+  --coral-fg: #b03b26;
+  --ok-fg: #0d7545;
+  --event: rgba(232, 229, 219, 0.96);
+  --shadow-card: rgba(40, 50, 30, 0.16);
+
+  --shadow: 0 24px 70px rgba(40, 50, 30, 0.2);
+}
+
+/* 亮色下「应用」页的字母图标换成浅色片：深色的 hsl 底片在白纸上像补丁，字也发灰。
+   这条在 tokens.css 里是全局规则（.ico 是 AppsView 的 scoped 类）：主题特异性 (0,3,0)
+   高于组件基础规则 .ico[data-v-xxx] (0,2,0)，不必在组件里写主题分支。 */
+:root[data-theme="light"] .ico:not(.img) {
+  color: hsl(var(--h) 52% 24%);
+  background: linear-gradient(150deg, hsl(var(--h) 52% 90%), hsl(var(--h) 45% 82%));
+  border-color: hsl(var(--h) 40% 62% / 0.55);
+}
+
+/* 动效「减少」：设置页里切到这一档时 <html data-motion="reduce">。
+   一处集中降级，比在二十个组件里各写一个 if 可靠。
+   注意不是全关——把时长压到 1ms 仍会触发 transitionend/animationend，
+   否则依赖它们的代码会永远等不到回调。 */
+:root[data-motion="reduce"] *,
+:root[data-motion="reduce"] *::before,
+:root[data-motion="reduce"] *::after {
+  animation-duration: 1ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 1ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* 全屏时用这个属性去掉屏幕四角的圆角泄漏（ARCHITECTURE §3.2）：
+   原生圆角由后端 DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE → DONOTROUND) 去掉，
+   这里同步把网页壳的圆角/外描边清零，保证整屏窗口四个角都是应用底色而不是桌面。 */
+[data-workbench-max],
+[data-workbench-max] body,
+[data-workbench-max] #app,
+[data-workbench-max] .shell {
+  border-radius: 0 !important;
+}
+
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
+input { font: inherit; color: inherit; background: none; border: 0; outline: 0; }
+input::placeholder { color: var(--faint); }
+::selection { background: rgba(201, 255, 99, 0.28); }
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 6px; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: rgb(var(--tint-rgb) / 0.14); border-radius: 4px; }

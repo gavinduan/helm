@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗默认权限：核心窗口操作 + 全局快捷键。贴图窗（v0.42，label sticker-<id>）同样走这份能力：它要 startDragging / 失焦事件等核心窗口权限；快速粘贴面板（v0.46，label paste）要事件 listen 与窗口 API，也走这里。",
+  "windows": [
+    "main",
+    "sticker-*",
+    "paste"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-close",
+    "global-shortcut:default"
+  ]
+}

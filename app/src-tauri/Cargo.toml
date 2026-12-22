@@ -1,0 +1,114 @@
+[package]
+name = "helm"
+version = "0.98.0"
+description = "Helm — 个人 PC 控制中心"
+authors = ["GavinDuan"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "helm_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 系统读数（CPU / 内存）。卡片上写「待接入」不如接真的——
+# 第一屏是「一眼知道机器状态」的地方，假的百分比比空白更糟。
+sysinfo = "0.33"
+
+# ShellExecuteW：启动 .lnk 必须走 shell，因为 .lnk 不是可执行文件。
+# IShellItemImageFactory：取图标必须走 shell 的渲染路径，ExtractIconEx 对 UWP 返回空白。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = [
+    # 定位走 WinRT 的 Geolocator：WebView2 的 navigator.geolocation 在这台机器上
+    # 永远超时（没弹授权、也没接入系统定位），而 WinRT 这条路读的是同一份系统定位服务。
+    "Devices_Geolocation",
+    "Foundation",
+    # 感知工具：OCR 走 WinRT OcrEngine（Media_Ocr + Imaging + Streams），
+    # 抓屏/窗口/电量走 Win32（Gdi 已有，补 Dwm、Power、Threading、键盘注入）。
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# 开机启动：只读写 HKCU\...\Run 里的一个值，不值得为它引一整个 autostart 插件。
+winreg = "0.52"
+
+# API Key 进系统凭据管理器，不进数据库（ARCHITECTURE §17.2）：
+# 整个 %APPDATA%\Helm 拷给别人也不该泄露 Key。windows-native 走 Windows Credential Manager。
+keyring = { version = "3", features = ["windows-native"] }
+
+# 模型连通性测试（ARCHITECTURE §17.2 的 model.test）。
+# 为什么不在 WebView 里 fetch：浏览器能连的服务商和 Rust 能连的不是一回事
+# （跨域策略、企业代理、证书），而将来 SSE 流式输出本来就只能在 Rust 侧读。
+# 用 native-tls（Windows 上是 schannel）而不是 rustls：这台机器没装 clang，
+# rustls 的 ring 要在构建期编汇编，装不上工具链就卡在 build script 里。
+# 顺带的好处是走系统证书库——公司网络装的那些根证书自动生效。
+# 必须 default-features=false：ureq 默认就带 rustls，不关掉它会一起编进来。
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+
+# 自动更新（v0.85）：Ed25519 验证签名清单 + SHA-256 校验安装包。
+# 为什么不用 ring：它要 clang 编汇编；ed25519-dalek 是纯 Rust（fiat 后端）。
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
+# 清单与安装包的 SHA-256；sha2 也是 Cargo.lock 里已有的传递依赖。
+sha2 = "0.10"
+
+# 云同步（v0.88）：口令派生密钥 + 认证加密。纯 Rust，无 C 编译步骤。
+# pbkdf2 的 hmac 也是 Cargo.lock 里已有的传递依赖；chacha20poly1305 是唯一新增。
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+chacha20poly1305 = "0.10"
+# 信封里的 salt / nonce / ciphertext 用 base64；它早就在 Cargo.lock 里（传递依赖）。
+base64 = "0.22"
+
+# 图标要存成 PNG：16 张 64×64 的 BMP 是 1MB，PNG 是 40KB。
+png = "0.18"
+
+# 文件工具（file.grep / file.glob）：按内容正则搜、按通配符找文件。
+# 两者和 walkdir 早就作为传递依赖在 Cargo.lock 里，这里只是显式声明。
+regex = "1"
+glob = "0.3"
+walkdir = "2"
+# web.fetch / web.search：URL 解析（含相对路径跳转）与查询串编码。
+# 两者都在 Cargo.lock 里（url 2.5.9 / form_urlencoded 1.2.3），不会拉新的传递依赖。
+url = "2"
+form_urlencoded = "1"
+# file.read 的 PDF / Office 解析：docx / xlsx / pptx 是 zip 里的 XML，
+# PDF 用 pdf-extract 抽文本。只在读文件时用到，不让模型看二进制。
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+pdf-extract = "0.12"
+
+[profile.dev]
+incremental = true
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
