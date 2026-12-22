@@ -2245,7 +2245,8 @@ mod tests {
         make_exec(&exe);
         let raw = exe.display().to_string();
         // 大小写不同也算同一个文件（Unix 大小写敏感的文件系统上先造出大写路径的副本，才能走到去重那一步）。
-        let upper_raw = raw.to_uppercase();
+        // 只把文件名大写（目录路径保持原样，/tmp 的上级目录未必存在大写形式）。
+        let upper_raw = dir.join("MY TOOL.EXE").display().to_string();
         if upper_raw != raw && !Path::new(&upper_raw).exists() {
             std::fs::write(&upper_raw, b"MZ").unwrap();
             make_exec(Path::new(&upper_raw));
