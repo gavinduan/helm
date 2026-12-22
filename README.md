@@ -54,7 +54,7 @@ Helm 是一个**本地优先**的 Windows 桌面应用：一个全屏的首屏�
 | macOS | Apple Silicon / Intel | `.dmg` 磁盘映像（内含 `Helm.app`） |
 | Linux | x64 | `.deb` 安装包、`.AppImage` 便携镜像 |
 
-每个 Release 还附带 `SHA256SUMS.txt` 校验和，以及签名更新清单 `feed.txt`（见 [docs/UPDATE.md](./docs/UPDATE.md)）。
+每个 Release 还附带 `SHA256SUMS.txt` 校验和，以及签名更新清单 `feed.txt`（arm64）与 `feed-x64.txt`（x64）（见 [docs/UPDATE.md](./docs/UPDATE.md)）。
 
 **Windows 安装包**是自绘的 NSIS 安装器：装到当前用户目录 `%LOCALAPPDATA%\Programs\Helm`，创建开始菜单快捷方式与卸载项，不需要管理员权限。
 

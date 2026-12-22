@@ -18,7 +18,7 @@ use crate::db::Db;
 pub const ICON_PX: u32 = 64;
 
 /// 取图标时给 Shell 的尺寸。给它 64，系统会挑最接近的 48/64 资源再缩放。
-#[cfg(windows)]
+/// 非 Windows 下 extract 是返回 Err 的桩，这个常量没人用，但 png_for 里会传它。
 const REQUEST_PX: i32 = 64;
 
 fn icons_dir(db: &Db) -> PathBuf {

@@ -1003,6 +1003,9 @@ fn job_start(db: &Db, args: &Value) -> Result<FileOk, FileErr> {
     let seq = JOB_SEQ.fetch_add(1, Ordering::SeqCst);
     let id = format!("job-{}-{}", now_ms(), seq);
     let log_path = jdir.join(format!("{id}.log"));
+    // 先把日志文件建出来：读线程是等子进程有输出才创建它的，若命令还没吐字（或
+    // 缓冲着），紧接着读日志会报「找不到文件」。空日志也是合法的日志。
+    let _ = OpenOptions::new().create(true).append(true).open(&log_path);
     let meta_path = meta_path_of(&jdir, &id);
     let mut child = base_command(&cmd)
         .current_dir(&cwd)

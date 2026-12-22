@@ -32,7 +32,9 @@ if (!version || cargoVer !== version || pkg.version !== version) {
   fail(`版本号不一致：tauri.conf.json=${version} Cargo.toml=${cargoVer} package.json=${pkg.version}`);
 }
 
-const exePath = process.env.HELM_RELEASE_EXE || join(srcTauri, "target", "release", "helm.exe");
+// 相对路径按当前目录解析成绝对路径：makensis 会切到 .nsi 所在目录再解析 /DAPP_EXE，
+// 相对路径会找不到文件（CI 里用 HELM_RELEASE_EXE=src-tauri/target/<triple>/release/helm.exe 传入）。
+const exePath = resolve(process.env.HELM_RELEASE_EXE || join(srcTauri, "target", "release", "helm.exe"));
 if (!existsSync(exePath)) fail(`找不到 release 版 helm.exe：${exePath}\n先跑 npm run tauri build -- --no-bundle`);
 
 // 读 PE 头拿架构：NSIS 的 makensis 是 32 位程序，它封装进去的 exe 是什么架构
