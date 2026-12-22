@@ -119,7 +119,8 @@ jobs:
             windows-arm64) ARCH=arm64 ;;
           esac
           cp "app/src-tauri/target/${{ matrix.target }}/release/helm.exe" "dist-out/Helm_${VER}_${ARCH}.exe"
-          cp "app/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/Helm_${VER}_${ARCH}-setup.exe" "dist-out/"
+          # build-installer.mjs 把安装包写到 target/release/bundle/nsis 并复制到仓库根；从仓库根取。
+          cp "Helm_${VER}_${ARCH}-setup.exe" "dist-out/"
           ls -la dist-out
 
       # ---------- macOS ----------
