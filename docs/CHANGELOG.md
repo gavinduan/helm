@@ -4,6 +4,28 @@
 > 项目介绍、下载与快速开始请看根目录的 [README](../README.md)。
 
 ---
+## 工程化：GitHub Actions CI / 五平台发行工作流 / 重写 README（v0.98.0 发布链路）
+
+**做了什么**
+
+- 根 README 重写为面向访客的项目首页（徽章、截图、功能亮点、下载安装、快速上手、快捷键、平台支持、技术栈、从源码运行、测试、目录、文档）；原 2600 多行逐版本流水账移到本文。
+- `.github/workflows/ci.yml`：每次 push / PR 跑前端类型检查 + 16 个纯函数自测模块（968 项断言）+ Windows `cargo test --lib`（363 passed）+ Windows x64/arm64、macOS arm64/x64、Linux x64 构建校验。
+- `.github/workflows/release.yml`（调用 `build.yml`）：推送 `v*` 标签或手动 `workflow_dispatch`，在五个 runner 上构建发行版——Windows x64 / arm64（裸 exe + 自绘 NSIS 安装包）、macOS arm64 / x64（`.app` → UDZO `.dmg`）、Linux x64（`.deb` + AppImage）。
+- publish 任务运行 `app/scripts/make-release-feed.mjs` 生成 `SHA256SUMS.txt` 与两份 Ed25519 签名更新清单 `feed.txt`（arm64）/ `feed-x64.txt`（x64），再用 `softprops/action-gh-release` 创建或更新 Release 并上传全部资产。
+- `app/scripts/selftest.mjs`：`npm run selftest` 逐个用 node 运行 `src/lib/*.ts` 的自测，汇总通过模块数与断言数。
+- 跨平台修复：`keyring` 依赖按平台声明（Windows `windows-native` / macOS `apple-native` / Linux `sync-secret-service` + `crypto-rust` + `vendored`）；`icons.rs` 的 `REQUEST_PX` 在非 Windows 也能编译；`build-installer.mjs` 把 `HELM_RELEASE_EXE` 解析成绝对路径；`shell.rs` 的 `job_start` 预建空日志文件消除读日志的竞态；`files.rs` 测试统一 canonicalize 临时路径。
+
+**验证**
+
+- tag `v0.98.0`（commit `94d1128`）对应 CI run 与 Release run 全部 success；GitHub Release `v0.98.0` 已发布并标记 latest。
+- Release 资产 11 个：`SHA256SUMS.txt`、`feed.txt`、`feed-x64.txt`、`Helm_0.98.0_x64-setup.exe`、`Helm_0.98.0_arm64-setup.exe`、`Helm_0.98.0_x64.exe`、`Helm_0.98.0_arm64.exe`、`Helm_0.98.0_arm64.dmg`、`Helm_0.98.0_x64.dmg`、`Helm_0.98.0_amd64.deb`、`Helm_0.98.0_x86_64.AppImage`。全部下载后复算 SHA-256 与 `SHA256SUMS.txt` 一致；两份 feed 的 Ed25519 签名用内置开发公钥验证通过；裸 exe 的 PE 架构分别 x64 / arm64；两个 dmg 尾魔数 `koly`；deb 为合法 `ar` 归档；AppImage 为 x86_64 ELF 且含 squashfs。
+
+**已知限制**
+
+- macOS / Linux 产物只在 CI runner 上构建成功，未在对应系统启动验证；Windows x64 产物未在本地重跑安装（本机为 Windows arm64）。
+- 更新清单用公开在 `docs/UPDATE.md` 里的开发私钥签名（非发布级）；x64 客户端在设置里填 `feed-x64.txt`，程序下载落盘文件名固定带 `arm64` 只是历史命名。
+
+---
 ## v0.98 默认模型改用官方 DeepSeek · 出厂配置不再指向开发端点 · 清理开发 Key 与自定义配置残留 · 旧配置缺字段回落到 `deepseek-chat`
 
 以前全新安装后的默认模型配置里 `provider` 已经是 `deepseek`、`base_url` 也写着 `https://api.deepseek.com`，但 `model` 字段缺省为空串——首启引导看起来填好了 `deepseek-chat`，后端读出来的却要靠用户手动点一次「保存」才会落名；而用户机器上早已存在的 `%APPDATA%\Helm\app.db` 里 `settings.model.cfg` 还记着开发时的 `provider: <自定义> / base_url: http://<开发端点> / model: <开发模型> / last_ok: true`，Windows 凭据管理器 `model.helm` 里也留着那把对官方端点无效（401 `****lTAn is invalid`）的开发 Key，设置页一打开就显示「已连接」的假象。v0.98 把默认值、库里的旧值与凭据一起收口到官方 DeepSeek。

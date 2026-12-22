@@ -54,7 +54,7 @@ Helm 是一个**本地优先**的 Windows 桌面应用：一个全屏的首屏�
 | macOS | Apple Silicon / Intel | `.dmg` 磁盘映像（内含 `Helm.app`） |
 | Linux | x64 | `.deb` 安装包、`.AppImage` 便携镜像 |
 
-每个 Release 还附带 `SHA256SUMS.txt` 校验和，以及签名更新清单 `feed.txt`（arm64）与 `feed-x64.txt`（x64）（见 [docs/UPDATE.md](./docs/UPDATE.md)）。
+每个 Release 还附带 `SHA256SUMS.txt` 校验和，以及签名更新清单 `feed.txt`（arm64）与 `feed-x64.txt`（x64）：在 **设置 → 通用 → 更新** 填对应清单的 Release 下载地址即可检查更新（清单用开发密钥签名，正式发布前按 [docs/UPDATE.md](./docs/UPDATE.md) 换钥匙）。
 
 **Windows 安装包**是自绘的 NSIS 安装器：装到当前用户目录 `%LOCALAPPDATA%\Programs\Helm`，创建开始菜单快捷方式与卸载项，不需要管理员权限。
 
@@ -89,8 +89,8 @@ Helm 是一个**本地优先**的 Windows 桌面应用：一个全屏的首屏�
 
 | 平台 | 状态 |
 | --- | --- |
-| **Windows 10 / 11（x64 / arm64）** | 完整支持：全屏启动、速达拉起与图标、剪贴板监听与快速粘贴、截图贴图、定位、开机自启与系统托盘。 |
-| macOS / Linux | 可构建、可运行（首屏、速记、待办、日历、速达列表与自定义、Agent、搜索等跨平台功能），但部分系统集成目前是降级实现：速达启动与图标提取、剪贴板写入与监听、定位等仍以 Windows 为主，详见 [app/README.md](./app/README.md)。 |
+| **Windows 10 / 11（x64 / arm64）** | 完整支持：全屏启动、速达拉起与图标、剪贴板监听与快速粘贴、截图贴图、定位、开机自启与系统托盘。Release 产物由 CI 在 Windows runner 上构建；同源代码的本地 arm64 构建已在本机做过静默安装 / 卸载验证。 |
+| macOS / Linux | 可构建并已发布安装包（CI 在 macOS / Linux runner 上编译、打包成功）；首屏、速记、待办、日历、Agent、搜索等跨平台功能可用，但部分系统集成目前是降级桩：速达启动与图标提取、剪贴板写入与监听、定位、开机自启等仍以 Windows 为主，且**尚未在 macOS / Linux 真机上逐项运行验收**，详见 [app/README.md](./app/README.md)。 |
 
 ## 技术栈
 

@@ -59,7 +59,10 @@ npm run dev             # 只在浏览器里看 UI，IPC 走内存 mock，不用
 npm run build           # vue-tsc 类型检查 + vite 产物
 npm run tauri build -- --no-bundle   # 只出 release exe（src-tauri/target/release/helm.exe）
 npm run bundle:nsis     # 自写 NSIS 脚本打安装包（src-tauri/target/release/bundle/nsis/Helm_<version>_<arch>-setup.exe，并复制到仓库根）
+npm run selftest        # 逐个用 node 跑 src/lib/*.ts 的纯函数自测，汇总通过模块数与断言数
 ```
+
+> **CI / 发行**（v0.98.0 起）：`.github/workflows/ci.yml` 在 push / PR 上跑 `vue-tsc --noEmit`、`npm run selftest`（16 模块 968 断言）、Windows `cargo test --lib` 与五平台构建校验；`.github/workflows/release.yml`（调用 `build.yml`）在推送 `v*` 标签或手动触发时为 Windows x64 / arm64（裸 exe + 自绘 NSIS 安装包）、macOS arm64 / x64（`.dmg`）、Linux x64（`.deb` + AppImage）构建发行版，由 `scripts/make-release-feed.mjs` 生成 `SHA256SUMS.txt` 与签名清单 `feed.txt` / `feed-x64.txt` 并创建 GitHub Release。
 
 > **独立运行（不开 dev 服务器）**：`npm run tauri build`（或 `npm run tauri build -- --no-bundle` 只出 exe）
 > 会把前端打进 release 产物，之后双击 `src-tauri/target/release/helm.exe` 或装出来的 `Helm` 即可，
@@ -161,6 +164,7 @@ app/
 
 ## 已知缺口（下一步）
 
+- **发行链路（v0.98.0）**：CI 的 Windows 单测在 `windows-latest`（x64）上跑 363 passed；macOS / Linux 只做构建校验与本地产物打包，实际运行尚未在对应系统验收（速达启动与图标、剪贴板监听/写入、定位、开机自启在非 Windows 仍是 `cfg(not(windows))` 降级桩，`keyring` 走各平台系统凭据库）。更新清单 `feed.txt` / `feed-x64.txt` 仍用 `docs/UPDATE.md` 公开的开发私钥签名（非发布级，任何人可伪造清单）；x64 客户端下载后本地文件名固定叫 `Helm_<latest>_arm64-setup.exe` 只是历史命名。
 - **默认模型配置（v0.98）**：`MODEL_DEFAULT = "deepseek-chat"` 只做 serde / `Default` 回落与列表参考，不限制用户手填别的模型名；官方 DeepSeek 的模型名可能随服务商更新，用户可以自己改。用户库里的演示 / 历史业务数据（待办「测试 / DBG_A」、Agent 历史任务等）保留未清。被删的开发 Key `model.helm` 不可恢复，用官方 DeepSeek 需在设置页填自己的 Key 后「测试连接 / 保存」；`has_key=false` 时模型胶囊显示「未连接」。
 - **速达自定义（v0.97）**：别名只改速达页 / 总览速达卡 / 停靠栏的显示名，`name` 不动，Agent 的 `app.launch` 仍按原名或 id 匹配；置顶没有数量上限也不支持手动拖动排序，「常用」区仍固定按使用次数；隐藏项不在 `app_list / app_search` 里（`app_hidden_list` 可取回），`app_scan` 的 UPDATE 保留自定义列、不会把隐藏项恢复出来。拉起的「已在运行」对 AppX / 非 exe 快捷方式是启发式的：从 `.lnk` 字节里扫到的宿主 exe（如 `explorer.exe`）按 exe 名在所有同名可见窗口里取最前一个，所以 `Control Panel` / `Run` 在资源管理器已开着时会切到资源管理器窗口；`WSL` 没装分发版时一跑就退、不会留下运行窗口；`Windows Media Player Legacy` 的坏路径只回退到 `.lnk` 交给系统，不修路径。
 - **暂停态 paused（v0.96）**：`agent.rs::stop()` / `recover()` 落 `paused`；`busy()` 排除 paused（`agent_running` 回 `null`，可立刻开下一条）；`resume_with` 接受 paused 并写 `router`「从第 N 步接着做 · 前面 N 步不重跑」；`agent::list` 24h 口径不变，过期由 `archive()` 沉进「最近任务」标「跳过」仍可续做。前端 `lib/resume.ts` 54 项断言 + `AgentCard / AgentDrawer / TasksPanel / ipc.ts / prep.ts` 认 paused；`App.vue::stopTask`（`Ctrl+.`）改取 `number | null`，抽屉 `Ctrl+Enter` 走 `composeAlt`。真机 CDP：v1 23 + v2 27 + v3 24 = 74 项全过。限制：`recover()` 只收拾顶层任务，子任务停在 planning/acting 不在范围内；等待中（审批 / 提问卡）关窗后仍按 v0.17 / v0.69 重画不算 paused；「算了」不落库只在进程内存里；抽屉恢复条副行不含「停在第 N 步」（沿用 v0.75 口径）。
