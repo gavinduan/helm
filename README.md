@@ -20,9 +20,9 @@
 
 ## 这是什么
 
-Helm 是一个**本地优先**的 Windows 桌面应用：一个全屏的首屏仪表盘 + 一套真能落库的个人效率工具 + 一个带审批、记忆和撤销的个人 Agent。
+Helm 是一个**本地优先**的跨平台桌面应用（Windows / macOS / Linux）：一个全屏的首屏仪表盘 + 一套真能落库的个人效率工具 + 一个带审批、记忆和撤销的个人 Agent。
 
-- **数据全在本地**：SQLite（WAL + FTS5），存在 `%APPDATA%\Helm\app.db`；API Key 放系统凭据管理器，不进数据库。
+- **数据全在本地**：SQLite（WAL + FTS5），Windows 存在 `%APPDATA%\Helm\app.db`（macOS / Linux 存在各自的应用数据目录）；API Key 放系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串 / Linux 内核 keyutils），不进数据库。
 - **不是聊天窗**：Agent 有状态机、计划、记忆、工具权限与「动手前先告诉你将改什么」的干跑。
 - **安静但趁手**：键盘优先，几乎每个动作都有快捷键；界面可深色 / 亮色 / 跟随系统，支持中英双语。
 
@@ -90,14 +90,15 @@ Helm 是一个**本地优先**的 Windows 桌面应用：一个全屏的首屏�
 | 平台 | 状态 |
 | --- | --- |
 | **Windows 10 / 11（x64 / arm64）** | 完整支持：全屏启动、速达拉起与图标、剪贴板监听与快速粘贴、截图贴图、定位、开机自启与系统托盘。Release 产物由 CI 在 Windows runner 上构建；同源代码的本地 arm64 构建已在本机做过静默安装 / 卸载验证。 |
-| macOS / Linux | 可构建并已发布安装包（CI 在 macOS / Linux runner 上编译、打包成功）；首屏、速记、待办、日历、Agent、搜索等跨平台功能可用，但部分系统集成目前是降级桩：速达启动与图标提取、剪贴板写入与监听、定位、开机自启等仍以 Windows 为主，且**尚未在 macOS / Linux 真机上逐项运行验收**，详见 [app/README.md](./app/README.md)。 |
+| **macOS（Apple Silicon / Intel）** | v0.99 起主体系统集成已补齐：速达扫描 `/Applications`、`/System/Applications`、`~/Applications` 的 `.app`（读 `Info.plist` 找可执行文件），`open` 拉起，`sips` 把 `.icns` 转成 PNG 图标（失败退占位图）；剪贴板 `pbcopy` / `pbpaste` / `osascript` 监听与写入；快速粘贴用 `osascript` 模拟 ⌘V（首次需在「系统设置 → 隐私与安全性 → 辅助功能」授权）；截屏用 `screencapture`；窗口列表用 `lsappinfo`；开机自启写 `~/Library/LaunchAgents` 的 launchd plist；定位走 IP 反查；凭据存钥匙串。CI 在 macOS runner 上跑 `cargo test --lib` 与 `.app` / `.dmg` 打包；**尚未在 macOS 真机上逐项运行验收**。 |
+| **Linux（x64）** | v0.99 起主体系统集成已补齐：速达扫描 XDG 数据目录的 `.desktop`（解析 `[Desktop Entry]` 的 `Name` / `Exec` / `Icon` / `Terminal` / `Categories`），`gio launch` / `xdg-open` 拉起，图标按 `Icon=` 在 hicolor 等主题目录查找 PNG / SVG 并用 `rsvg-convert` 渲染；剪贴板 Wayland 用 `wl-copy` / `wl-paste`，X11 用 `xclip` / `xsel`；快速粘贴 X11 用 `xdotool`、Wayland 用 `wtype`；截屏按 `grim` / `scrot` / `gnome-screenshot` / `import` / `xfce4-screenshooter` / `spectacle` 依次尝试（Wayland 原生窗口下 xdotool 受限）；窗口列表用 `wmctrl`；开机自启写 `~/.config/autostart/helm.desktop`（XDG）；凭据存内核 keyutils。CI 在 Linux runner 上跑 `cargo test --lib` 与 `.deb` / `.AppImage` 打包；**尚未在 Linux 真机上逐项运行验收**，缺少相应命令行工具时会返回中文提示并优雅降级。 |
 
 ## 技术栈
 
 - **壳与运行时**：Tauri 2 · Rust 2021（`rusqlite` bundled、`sysinfo`、`ureq`、`ed25519-dalek`、`chacha20poly1305` 等）
 - **界面**：Vue 3 · TypeScript · Vite 6，无 UI 框架，全部设计 token 自绘
 - **存储**：SQLite WAL + FTS5，迁移 `M0001`–`M0023`（自动升级）；API Key 走系统凭据管理器
-- **测试与校验**：Rust 单元测试 363 项通过；前端 `vue-tsc --noEmit` + 16 个纯函数自测模块（968 项断言）；`cargo test --lib`、`vue-tsc` 与各平台构建都在 CI 里跑
+- **测试与校验**：Rust 单元测试 395 项通过；前端 `vue-tsc --noEmit` + 16 个纯函数自测模块（968 项断言）；`cargo test --lib` 在 Windows / macOS / Linux 三平台 CI 上跑，`vue-tsc` 与各平台构建也都在 CI 里跑
 
 ## 从源码运行
 

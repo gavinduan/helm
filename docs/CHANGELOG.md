@@ -1,7 +1,31 @@
 # 更新日志 · Helm
 
-> 这里保存 Helm 从 v0.3 到 v0.98 的逐版本开发记录（原 `README.md` 的全文），按时间倒序排列。
+> 这里保存 Helm 从 v0.3 到 v0.99 的逐版本开发记录（原 `README.md` 的全文 + 之后的逐版本记录），按时间倒序排列。
 > 项目介绍、下载与快速开始请看根目录的 [README](../README.md)。
+
+---
+## v0.99 全平台兼容 · macOS / Linux 主体系统集成 · CI 三平台跑 Rust 单测
+
+**做了什么**
+
+- 基础层：`events.rs` 本地时区改用 `libc::localtime_r` 计算偏移（原来非 Windows 恒 0）；`shell.rs` 非 Windows 的 `sh -c` 用 `pre_exec(setpgid)` 建独立进程组，`kill_tree` 杀 `-pid` 整组，`process_created` / `probe_process` 读 Linux `/proc/<pid>/stat` 判存活；`settings.rs` 非 Windows 开机自启写 macOS `~/Library/LaunchAgents/app.helm.desktop.plist` 或 Linux `$XDG_CONFIG_HOME/autostart/helm.desktop`；`geo.rs` 非 Windows 用 `ureq` 查 `ip-api.com` 返回经纬度；`files.rs` 新增 `home_dir()` 同时认 `USERPROFILE` 与 `HOME`，`~/...` 授权根在 macOS / Linux 也能展开。
+- `Cargo.toml`：新增 `[target.'cfg(unix)'.dependencies] libc = "0.2"`；`keyring` 按平台声明——Windows `windows-native`、macOS `apple-native`、Linux `linux-native`（内核 keyutils，纯 Rust，不依赖 D-Bus / OpenSSL；替换 v0.98 的 `sync-secret-service` + `crypto-rust` + `vendored`，`Cargo.lock` 随之精简 300 余行）。
+- 速达（`apps.rs` / `icons.rs`）：macOS 扫描 `/Applications`、`/System/Applications`、`~/Applications` 的 `.app`（纯文本解析 `Info.plist` 找 `CFBundleExecutable`，二进制 plist 回退 `Contents/MacOS` 唯一可执行文件），`open -- <path>` 拉起，`sips` 把 `.icns` 转 PNG 图标（失败退纯 Rust 生成的圆角渐变占位图）；Linux 扫描 XDG 数据目录 `applications/` 的 `.desktop`（只读 `[Desktop Entry]`，`Name[zh_CN]` 优先，`Exec` 分词去 `%f/%U` 等字段码，跳过 `Hidden/NoDisplay` / 非 `Application`），`gio launch` 或 `xdg-open` 拉起，图标按 `Icon=` 在 `hicolor` 等主题目录找 PNG / SVG 并用 `rsvg-convert` 渲染；新增 `launch_spec` / `launch_info` / `launch_info_spawn` 与 Unix 手动条目校验；`exe_key_of` / `target_exe_keys` 在非 Windows 不要求 `.exe` 后缀并解析 `.app` / `.desktop` 的真实可执行名用于「已运行就切前台」。
+- 剪贴板与快速粘贴（`clips.rs` / `paste.rs`）：macOS `pbcopy` / `pbpaste` / `osascript` 监听与写入；Linux 有 `WAYLAND_DISPLAY` 优先 `wl-copy` / `wl-paste`，否则 `xclip` / `xsel`；非 Windows `spawn_watcher` 改为 600ms 轮询读文本（FNV 去重、`SUPPRESS` 防回环、按 `recording(db)` 决定记录并发 `clip` 事件）；`paste.rs` 的 `info().supported` 三平台为真，非 Windows `accept_async` / `deliver` 可在无前台句柄时继续，粘贴用 macOS `osascript`（System Events ⌘V）或 Linux `xdotool`（X11）/ `wtype`（Wayland）。
+- 感知与截图（`perceive.rs` / `snip.rs` / `screen.rs`）：新增非 Windows `mod imp`——窗口列表 Linux 解析 `wmctrl -lpG`、macOS 宽松解析 `lsappinfo list`；聚焦 Linux `xdotool windowactivate --sync`、macOS `osascript` frontmost；截屏 macOS `screencapture`，Linux 依次试 `grim` / `scrot` / `gnome-screenshot` / `import` / `xfce4-screenshooter` / `spectacle`；电量 Linux 读 `/sys/class/power_supply/BAT*`、macOS 解析 `pmset -g batt`；网络与磁盘改用 `sysinfo` 跨平台 API；`window_list` / `window_focus` / `screen_capture` / `dry_capture` / `dry_focus` 非 Windows 分支改为真实实现（非 Windows OCR 为空并带 `ocr_error`）；`snip.rs` 非 Windows 抓整屏 PNG 解码为 BGRA；`screen.rs` 非 Windows 用 `set_size` + `set_position`。
+- CI：`.github/workflows/ci.yml` 的 `rust-tests` 从仅 Windows 扩为 Windows（`windows-latest`）/ macOS（`macos-latest`）/ Linux（`ubuntu-22.04`，apt 装 WebKit2GTK 4.1 等依赖）三平台矩阵，各跑 `cargo test --lib --locked`。
+- 文档与版本：六处升 `0.99.0`；设置页与首次引导的 Key 存储说明改为「Windows 凭据管理器 / macOS 钥匙串 / Linux 内核 keyutils」；根 README 的平台支持、技术栈测试数、简介重写；`app/README.md`、`ARCHITECTURE.md` §7.55、`PRODUCT.md` 同步。
+
+**验证**
+
+- 本地 Windows arm64：`cargo test --lib --locked` → **395 passed; 0 failed**（apps 31、icons 12、clips 8、paste 4 等；新增的 `.desktop` / plist / `.app` 扫描、图标候选、URI、xdotool 解析等纯函数测试在 Windows 上也能跑）；`cargo check --lib --target x86_64-unknown-linux-gnu` 交叉类型检查 EXIT 0；`vue-tsc --noEmit` EXIT 0、`npm run selftest` 16 模块 968 断言通过。
+- GitHub Actions（commit `79e11d3`）：三平台 `cargo test --lib` 全部通过；五平台构建校验通过。
+
+**已知限制**
+
+- macOS / Linux 尚未在真机上逐项运行验收：`.app` / `.desktop` 拉起、`sips` / `rsvg-convert` 图标、`pbcopy` / `wl-copy` / `xclip`、`screencapture` / `grim` / `scrot`、`xdotool` / `wtype`、`wmctrl` / `lsappinfo` 等系统工具调用按标准行为实现，实际表现受系统版本、桌面环境、Wayland/X11 与权限影响；缺工具时返回中文提示或优雅降级。
+- macOS 快速粘贴与 `osascript` 聚焦需在「系统设置 → 隐私与安全性 → 辅助功能」授权；Wayland 原生窗口下 `xdotool` 拿不到前台窗口，`wtype` 只在 wlroots 系有效；Linux `put_files` 只有 `wl-copy` 支持；macOS `lsappinfo` 粒度只到前台应用，无逐窗口矩形；macOS 二进制 `Info.plist` 不解析；非 Windows 的 `screen.capture` 不做 OCR（`ocr_error` 说明）；Linux 凭据用内核 keyutils，持久化取决于 keyutils 策略。
+- 更新清单仍用公开的开发私钥签名（非发布级）；macOS `.app` 与 Windows 安装包未做代码签名 / 公证。
 
 ---
 ## 工程化：GitHub Actions CI / 五平台发行工作流 / 重写 README（v0.98.0 发布链路）

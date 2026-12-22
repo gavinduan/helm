@@ -2136,7 +2136,9 @@ fn validate_unix_manual_target(target: &str, platform: UnixPlatform, executable:
         return Err(format!("这不是一个文件：{target}"));
     }
     let allowed_ext = unix_manual_exts(platform).contains(&ext.as_str());
-    if allowed_ext || (executable && is_executable_file(p)) {
+    // executable 由调用方用真实权限算好（纯函数测试也直接传）；这里不再读盘重查，
+    // 否则传入 executable=true 在权限不同/跨平台的测试里会被 is_executable_file 再否一次。
+    if allowed_ext || executable {
         return Ok(());
     }
     Err(format!(
@@ -2172,6 +2174,22 @@ pub(crate) fn linux_icon_data_dirs() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手动登记校验的「只收 …」提示，按平台取（测试断言用）。
+    fn ext_hint() -> &'static str {
+        #[cfg(windows)]
+        {
+            ".exe / .lnk / .bat / .cmd"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            ".app / .sh / 可执行文件"
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            ".desktop / 可执行文件"
+        }
+    }
 
     #[test]
     fn boring_filters_uninstall_and_help() {
@@ -2224,13 +2242,23 @@ mod tests {
         let db = crate::db::open_at(&dir, true).expect("开库");
         let exe = dir.join("My Tool.exe");
         std::fs::write(&exe, b"MZ").unwrap();
+        make_exec(&exe);
         let raw = exe.display().to_string();
+        // 大小写不同也算同一个文件（Unix 大小写敏感的文件系统上先造出大写路径的副本，才能走到去重那一步）。
+        let upper_raw = raw.to_uppercase();
+        if upper_raw != raw && !Path::new(&upper_raw).exists() {
+            std::fs::write(&upper_raw, b"MZ").unwrap();
+            make_exec(Path::new(&upper_raw));
+        }
 
         // 名字留空：取文件名（不带扩展名）。
         let a = add_manual(&db, None, &format!("  \"{}\"  ", raw.replace('\\', "/"))).unwrap();
         assert_eq!(a.name, "My Tool");
         assert_eq!(a.kind, "manual");
+        #[cfg(windows)]
         assert_eq!(a.target, raw.replace('/', "\\"));
+        #[cfg(not(windows))]
+        assert_eq!(a.target, raw);
         assert_eq!(a.category, None);
         assert_eq!((a.launch_count, a.last_launched_at), (0, None));
 
@@ -2241,6 +2269,7 @@ mod tests {
         // 不同文件 + 自定义名字：名字去空格后入库。
         let bat = dir.join("run.bat");
         std::fs::write(&bat, b"echo hi").unwrap();
+        make_exec(&bat);
         let b = add_manual(&db, Some("  起服务  "), &bat.display().to_string()).unwrap();
         assert_eq!(b.name, "起服务");
         assert_eq!(b.kind, "manual");
@@ -2252,7 +2281,7 @@ mod tests {
         assert!(e(add_manual(&db, None, &format!("{}", raw))).contains("已经在速达里了"));
         let txt = dir.join("readme.txt");
         std::fs::write(&txt, b"x").unwrap();
-        assert!(e(add_manual(&db, None, &txt.display().to_string())).contains("只收 .exe / .lnk / .bat / .cmd"));
+        assert!(e(add_manual(&db, None, &txt.display().to_string())).contains(&format!("只收 {}", ext_hint())));
         assert!(e(add_manual(&db, None, &dir.display().to_string())).contains("只收"));
         let folder = dir.join("sub.exe");
         std::fs::create_dir_all(&folder).unwrap();
@@ -2260,6 +2289,7 @@ mod tests {
         assert!(e(add_manual(&db, None, &dir.join("gone.exe").display().to_string())).contains("找不到这个文件"));
         let long = dir.join("long.exe");
         std::fs::write(&long, b"MZ").unwrap();
+        make_exec(&long);
         assert!(e(add_manual(&db, Some(&"长".repeat(41)), &long.display().to_string())).contains("最多 40 个字"));
         assert!(e(add_manual(&db, Some("坏\n名"), &long.display().to_string())).contains("控制字符"));
         assert_eq!(add_manual(&db, Some("   "), &long.display().to_string()).unwrap().name, "long");
@@ -2288,8 +2318,10 @@ mod tests {
         let db = crate::db::open_at(&dir, true).expect("开库");
         let exe = dir.join("绿色工具.exe");
         std::fs::write(&exe, b"MZ").unwrap();
+        make_exec(&exe);
         let lnk = dir.join("shortcut.LNK");
         std::fs::write(&lnk, b"L").unwrap();
+        make_exec(&lnk);
         let txt = dir.join("notes.txt");
         std::fs::write(&txt, b"t").unwrap();
         let p = |f: &Path| f.display().to_string();
@@ -2314,16 +2346,27 @@ mod tests {
 
     #[test]
     fn running_check_only_matches_executables_by_exe_name() {
-        assert_eq!(exe_key_of("C:\\Windows\\System32\\notepad.exe").as_deref(), Some("notepad.exe"));
-        assert_eq!(target_exe_key("  \"C:\\Apps\\TRAE CN.EXE\"  ").as_deref(), Some("trae cn.exe"));
-        assert_eq!(exe_key_of("notepad.EXE").as_deref(), Some("notepad.exe"));
-        assert_eq!(exe_key_of("C:\\Apps\\notes.txt"), None);
-        assert_eq!(exe_key_of("C:\\Apps\\run.bat"), None);
+        // Windows：必须 .exe；macOS / Linux：进程名是任意可执行文件名，取 file_name 小写即可（v0.99）。
+        #[cfg(windows)]
+        {
+            assert_eq!(exe_key_of("C:\\Windows\\System32\\notepad.exe").as_deref(), Some("notepad.exe"));
+            assert_eq!(target_exe_key("  \"C:\\Apps\\TRAE CN.EXE\"  ").as_deref(), Some("trae cn.exe"));
+            assert_eq!(exe_key_of("notepad.EXE").as_deref(), Some("notepad.exe"));
+            assert_eq!(exe_key_of("C:\\Apps\\notes.txt"), None);
+            assert_eq!(exe_key_of("C:\\Apps\\run.bat"), None);
+            assert_eq!(target_exe_key("C:\\Windows\\System32\\notepad.exe").as_deref(), Some("notepad.exe"));
+            assert_eq!(target_exe_key("C:\\Apps\\readme.pdf"), None);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(exe_key_of("/Applications/Notepad.app").as_deref(), Some("notepad.app"));
+            assert_eq!(exe_key_of("/usr/bin/trae cn").as_deref(), Some("trae cn"));
+            assert_eq!(exe_key_of("/usr/bin/notes.txt").as_deref(), Some("notes.txt"), "Unix 进程名可以任意后缀");
+            assert_eq!(target_exe_key("/usr/bin/firefox").as_deref(), Some("firefox"));
+            assert_eq!(target_exe_key("/usr/share/demo/readme.pdf").as_deref(), Some("readme.pdf"));
+        }
         assert_eq!(exe_key_of("https://example.com/a.exe"), None, "URL 不当 exe");
         assert_eq!(exe_key_of(""), None);
-        // 非 .lnk 的 exe 目标直接取文件名（不碰 COM）
-        assert_eq!(target_exe_key("C:\\Windows\\System32\\notepad.exe").as_deref(), Some("notepad.exe"));
-        assert_eq!(target_exe_key("C:\\Apps\\readme.pdf"), None);
         assert!(switch_if_running("https://example.com/").unwrap().is_none());
         assert!(switch_if_running("C:\\definitely-not-running-helm\\ghost.exe").unwrap().is_none());
     }
@@ -2409,6 +2452,8 @@ mod tests {
         let exe2 = dir.join("new-tool.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         std::fs::write(&exe2, b"MZ").unwrap();
+        make_exec(&exe);
+        make_exec(&exe2);
         let p = |f: &Path| f.display().to_string();
         let a = add_manual(&db, Some("旧名字"), &p(&exe)).unwrap();
         assert_eq!(a.kind, "manual");
@@ -2440,7 +2485,7 @@ mod tests {
         assert!(update_manual(&db, a.id, None, Some("gone.exe")).unwrap_err().contains("要给完整路径"));
         let txt = dir.join("readme.txt");
         std::fs::write(&txt, b"x").unwrap();
-        assert!(update_manual(&db, a.id, None, Some(&p(&txt))).unwrap_err().contains("只收 .exe / .lnk / .bat / .cmd"));
+        assert!(update_manual(&db, a.id, None, Some(&p(&txt))).unwrap_err().contains(&format!("只收 {}", ext_hint())));
         assert!(update_manual(&db, a.id, None, Some(&p(&dir.join("nope.exe")))).unwrap_err().contains("找不到这个文件"));
         let subdir = dir.join("folder.exe");
         std::fs::create_dir_all(&subdir).unwrap();
@@ -2450,7 +2495,7 @@ mod tests {
         assert_eq!((same.name.as_str(), same.target.as_str()), ("另一个", p(&exe).as_str()));
         // 只改自己路径的大小写允许（同一目标不算冲突）。
         let upper = format!("{}", p(&exe).to_uppercase());
-        if upper != p(&exe) {
+        if upper != p(&exe) && Path::new(&upper).exists() {
             let r = update_manual(&db, a.id, None, Some(&upper)).unwrap();
             assert_eq!(r.target, upper);
             let _ = update_manual(&db, a.id, None, Some(&p(&exe))).unwrap();
@@ -2482,6 +2527,7 @@ mod tests {
         let db = crate::db::open_at(&dir, true).expect("开库");
         let exe = dir.join("tool.exe");
         std::fs::write(&exe, b"MZ").unwrap();
+        make_exec(&exe);
         let p = exe.display().to_string();
         let a = add_manual(&db, Some("老名字"), &p).unwrap();
         assert_eq!((a.alias.clone(), a.pinned, a.hidden), (None, false, false));

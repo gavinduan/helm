@@ -1346,8 +1346,12 @@ mod tests {
         // cwd 在授权根里：授权目录内可用
         let out = run(&db, &json!({ "cmd": "echo hi", "cwd": work.display().to_string() })).unwrap();
         assert!(out.data["cwd"].as_str().unwrap().ends_with("work"));
-        // cwd 越界拒绝
-        let err = run(&db, &json!({ "cmd": "echo hi", "cwd": "C:/Windows" })).unwrap_err();
+        // cwd 越界拒绝（Windows 用 C:/Windows；Unix 上绝对路径直接当系统目录）
+        #[cfg(windows)]
+        let outside = "C:/Windows";
+        #[cfg(not(windows))]
+        let outside = "/etc";
+        let err = run(&db, &json!({ "cmd": "echo hi", "cwd": outside })).unwrap_err();
         assert_eq!(err.code, "not_allowed", "{}", err.message);
         // 不在允许列表
         let err = run(&db, &json!({ "cmd": "certutil -hashfile foo" })).unwrap_err();

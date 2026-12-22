@@ -9003,7 +9003,9 @@ fn tmp(name: &str) -> Db {
         assert_eq!(decide_perm(&p, "shell.run", "act", 2, &json!({"cmd": "git status"})).0, "auto");
         assert_eq!(decide_perm(&p, "shell.run", "act", 2, &json!({"cmd": "git commit -m x"})).0, "ask");
         // 路径规则：~ 展开后小写比对，** 跨目录
-        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:/Users/me".into()).replace('\\', "/");
+        let home = crate::files::home_dir()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| "C:/Users/me".into());
         let ssh = format!("{home}/.ssh/id_ed25519");
         let (perm, hit) = decide_perm(&p, "file.read", "read", 0, &json!({"path": ssh}));
         assert_eq!(perm, "deny", "deny 规则优先于 allow 规则");

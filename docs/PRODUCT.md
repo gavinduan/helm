@@ -1,4 +1,4 @@
-# Helm · 产品定义 v0.39
+# Helm · 产品定义 v0.39（v0.99 补注：跨平台）
 
 > 一台开机就铺满屏幕的个人控制中心。基础工作在这里完成，复杂任务从这里发射。
 >
@@ -9,6 +9,8 @@
 ## 1. 一句话
 
 **Helm 是 Windows 上的“第一屏”：开机即全屏，键盘即操作，本地即数据，复杂任务一键发射到原生应用。**
+
+v0.99 起 Helm 走向全平台：Windows 仍是完整参考平台，macOS 与 Linux 的主体系统集成（速达扫描 / 拉起 / 图标、剪贴板、快速粘贴、截屏、窗口、电量、开机自启、定位、时区）已实现并有 CI 三平台测试，但尚未在 macOS / Linux 真机上逐项运行验收（详见根 [README](../README.md#平台支持) 与 [ARCHITECTURE](./ARCHITECTURE.md) §7.55）。
 
 它不试图替代 Windows，也不试图替代 Obsidian / VS Code / 微信；它负责“开始”和“收拢”。
 
@@ -160,6 +162,7 @@ Helm
 - [x] 云同步（v0.88：E2E 加密快照的最小切片——任意同步文件夹（默认 `<数据目录>/sync`）+ 口令派生密钥 PBKDF2-HMAC-SHA256（60 万轮）+ XChaCha20-Poly1305 加密整份数据，文件 `helm-sync.helm`；上传写临时文件后原子改名、拉取先自动留整目录安全快照再整份替换本机数据；设置 → 通用页「云同步」区块；错口令 / 篡改 / 坏文件明确报错且不动本机；不做条目级合并、不自动同步，见 ARCHITECTURE §7.43 与 helm/README v0.88 节）
 - [x] 扩展系统（v0.91：指令型扩展的最小切片——用户自写 `<数据目录>/extensions/<slug>/EXTENSION.md`（front matter `name / title / when` + 正文 ≤ 4000 字），启用且解析无误的按名字升序拼进 Agent 系统提示；侧栏「扩展」/ `⌃⇧E` 面板可看正文、新建、改原文、停用启用、两下确认删除，坏文件照常列出可改可删但不注入；只注入系统提示，不改工具 / 权限 / 视图 / 窗口，见 ARCHITECTURE §7.46 与 helm/README v0.91 节）
 - [x] 手机端（v0.92：局域网只读快照看板的最小切片，不是小程序也不是完整 PWA——Helm 进程内起一个口令保护的只读 HTTP 服务（默认端口 47321），设置 → 通用 →「手机看板」一键开关、看白底二维码与带口令的地址、复制地址、换口令；手机连同一个 Wi-Fi 扫码或浏览器打开 `http://<局域网IP>:<端口>/#t=<口令>` 就能看今日专注、今天及逾期的待办、接下来 3 天的日程与最近 5 条速记预览，页面每 20 秒自动刷新，`/manifest.webmanifest` 可添加到主屏但没有 Service Worker 离线缓存；只读、手机端不能写，明文 HTTP 仅适合可信局域网；网关设置重启后自动恢复，见 ARCHITECTURE §7.47 与 helm/README v0.92 节）
+- [x] 全平台兼容（v0.99 落地：Windows / macOS / Linux 主体系统集成——`apps.rs` 增 macOS `.app` 与 Linux `.desktop` 扫描、`launch_spec / launch_info / launch_info_spawn`、`open / gio launch / xdg-open` 拉起与 Unix 手动条目校验；`icons.rs` 增 `sips` 转 `.icns`、Linux 按 `Icon=` 查主题 + `rsvg-convert` 渲染与占位 PNG；`clips.rs` 增 `pbcopy / pbpaste / osascript` 与 `wl-copy / wl-paste / xclip / xsel` 监听与写入；`paste.rs` 增 `osascript / xdotool / wtype` 模拟粘贴；`perceive.rs` 增非 Windows `mod imp`（`wmctrl / xdotool / lsappinfo` 窗口、`/sys/class/power_supply` 与 `pmset` 电量、`sysinfo` 网络磁盘、`screencapture / grim / scrot / import / xfce4-screenshooter / spectacle` 截屏）；`snip.rs` 非 Windows 抓帧解码；`settings.rs` 非 Windows 开机自启写 LaunchAgent plist / XDG autostart；`events.rs` 本地时区、`shell.rs` 进程组与 `/proc` 探测、`geo.rs` IP 定位、`files.rs` `HOME` 展开；`Cargo.toml` `libc` 与 Linux `keyring { linux-native }`；`.github/workflows/ci.yml` 三平台 `cargo test --lib`（395 passed）；真机仅 Windows，macOS / Linux 尚未逐项运行验收）
 - [x] 自动更新（v0.85：签名清单 + 安装包校验的最小切片——`updates.rs` 用 Ed25519 验签清单、三段数字比版本，有新版时把安装包下载到 `<数据目录>/updates/` 并复核 SHA-256，校验通过后双击安装；设置 → 通用页「更新」区块填清单地址、检查更新；不做自替换与增量，见 ARCHITECTURE §7.40 与 `docs/UPDATE.md`）
 - [x] 多语言（v0.87：简体中文 / English 两档，`pref.v1.locale` 持久化、立即切换不重启；`lib/i18n.ts` 291 条词条双语同键 + 48 项断言；外壳（标题栏 / 模型胶囊 / 侧栏 / Dock）、命令面板全文（含英文触发词 `Add …` / `Note …`，中文触发词两种语言都认）与设置 → 通用页五段全部双语；权限 / Agent / MCP / 数据四页与业务视图正文本版仍为中文，见 ARCHITECTURE §7.42 与 helm/README v0.87 节）
 
