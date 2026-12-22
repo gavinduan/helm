@@ -27,39 +27,6 @@ sysinfo = "0.33"
 
 # ShellExecuteW：启动 .lnk 必须走 shell，因为 .lnk 不是可执行文件。
 # IShellItemImageFactory：取图标必须走 shell 的渲染路径，ExtractIconEx 对 UWP 返回空白。
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.57", features = [
-    # 定位走 WinRT 的 Geolocator：WebView2 的 navigator.geolocation 在这台机器上
-    # 永远超时（没弹授权、也没接入系统定位），而 WinRT 这条路读的是同一份系统定位服务。
-    "Devices_Geolocation",
-    "Foundation",
-    # 感知工具：OCR 走 WinRT OcrEngine（Media_Ocr + Imaging + Streams），
-    # 抓屏/窗口/电量走 Win32（Gdi 已有，补 Dwm、Power、Threading、键盘注入）。
-    "Foundation_Collections",
-    "Globalization",
-    "Graphics_Imaging",
-    "Media_Ocr",
-    "Storage_Streams",
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_System_Power",
-    "Win32_System_Threading",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_Graphics_Gdi",
-    "Win32_System_Com",
-    "Win32_System_DataExchange",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
-    "Win32_System_SystemInformation",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Environment",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-# 开机启动：只读写 HKCU\...\Run 里的一个值，不值得为它引一整个 autostart 插件。
-winreg = "0.52"
-keyring = { version = "3", features = ["windows-native"] }
 
 # 模型连通性测试（ARCHITECTURE §17.2 的 model.test）。
 # 为什么不在 WebView 里 fetch：浏览器能连的服务商和 Rust 能连的不是一回事
@@ -111,6 +78,40 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = [
+    # 定位走 WinRT 的 Geolocator：WebView2 的 navigator.geolocation 在这台机器上
+    # 永远超时（没弹授权、也没接入系统定位），而 WinRT 这条路读的是同一份系统定位服务。
+    "Devices_Geolocation",
+    "Foundation",
+    # 感知工具：OCR 走 WinRT OcrEngine（Media_Ocr + Imaging + Streams），
+    # 抓屏/窗口/电量走 Win32（Gdi 已有，补 Dwm、Power、Threading、键盘注入）。
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# 开机启动：只读写 HKCU\...\Run 里的一个值，不值得为它引一整个 autostart 插件。
+winreg = "0.52"
+keyring = { version = "3", features = ["windows-native"] }
 
 [profile.dev]
 incremental = true
