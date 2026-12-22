@@ -10,7 +10,8 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "bundle:nsis": "node src-tauri/installer/build-installer.mjs"
+    "bundle:nsis": "node src-tauri/installer/build-installer.mjs",
+    "selftest": "node scripts/selftest.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

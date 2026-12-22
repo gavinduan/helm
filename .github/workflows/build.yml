@@ -1,0 +1,173 @@
+name: Build release binaries
+
+# 由 release.yml 调用：在指定平台 / 架构上编译 Helm，上传产物到工作流 artifact。
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 要构建的 git ref
+        type: string
+        required: true
+    outputs:
+      ok:
+        description: 构建成功标记
+        value: ${{ jobs.build.outputs.ok }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ---- Windows：裸 exe + 自绘 NSIS 安装包 ----
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            kind: windows
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            kind: windows
+          # ---- macOS：.app → .dmg ----
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            kind: macos
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            kind: macos
+          # ---- Linux：deb + AppImage（在较老的 Ubuntu 22.04 上构建，兼容更广的 glibc）----
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            kind: linux
+    runs-on: ${{ matrix.os }}
+    outputs:
+      ok: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Linux 系统依赖（WebKit2GTK 4.1）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf \
+            libfuse2 file wget
+          # AppImage 打包工具（linuxdeploy）依赖 FUSE；Ubuntu 22.04 用 libfuse2，24.04 用 libfuse2t64
+          sudo apt-get install -y --no-install-recommends libfuse2 || sudo apt-get install -y --no-install-recommends libfuse2t64
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          workspaces: app/src-tauri -> target
+
+      - name: 安装前端依赖
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      # ---------- Windows ----------
+      - name: 构建（Windows 裸 exe）
+        if: matrix.kind == 'windows'
+        working-directory: app
+        run: npx tauri build --no-bundle --target ${{ matrix.target }}
+
+      - name: 打自绘 NSIS 安装包
+        if: matrix.kind == 'windows'
+        working-directory: app
+        shell: bash
+        env:
+          HELM_RELEASE_EXE: src-tauri/target/${{ matrix.target }}/release/helm.exe
+        run: |
+          # 复用 tauri 自动下载的 NSIS（%LOCALAPPDATA%\tauri\NSIS-3.13\Bin\makensis.exe），没有就装一个
+          LA="$(cygpath -u "$LOCALAPPDATA")"
+          if [ ! -f "$LA/tauri/NSIS-3.13/Bin/makensis.exe" ] && [ ! -f "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
+            choco install nsis -y --no-progress
+          fi
+          node src-tauri/installer/build-installer.mjs
+
+      - name: 整理 Windows 产物
+        if: matrix.kind == 'windows'
+        shell: bash
+        run: |
+          set -e
+          VER=$(node -p "require('./app/package.json').version")
+          mkdir -p dist-out
+          case "${{ matrix.name }}" in
+            windows-x64)   ARCH=x64 ;;
+            windows-arm64) ARCH=arm64 ;;
+          esac
+          cp "app/src-tauri/target/${{ matrix.target }}/release/helm.exe" "dist-out/Helm_${VER}_${ARCH}.exe"
+          cp "app/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/Helm_${VER}_${ARCH}-setup.exe" "dist-out/"
+          ls -la dist-out
+
+      # ---------- macOS ----------
+      - name: 构建（macOS .app）
+        if: matrix.kind == 'macos'
+        working-directory: app
+        run: npx tauri build --bundles app --target ${{ matrix.target }}
+
+      - name: 打 .dmg
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          set -e
+          VER=$(node -p "require('./app/package.json').version")
+          ARCH=${{ matrix.name }}
+          ARCH=${ARCH#macos-}
+          mkdir -p dist-out
+          APP="app/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Helm.app"
+          ls -la "${APP}/Contents/MacOS" || true
+          STAGE="dmg-stage"
+          rm -rf "${STAGE}" && mkdir -p "${STAGE}"
+          cp -R "${APP}" "${STAGE}/Helm.app"
+          ln -s /Applications "${STAGE}/Applications"
+          hdiutil create -volname "Helm" -srcfolder "${STAGE}" -ov -format UDZO "dist-out/Helm_${VER}_${ARCH}.dmg"
+          ls -la dist-out
+
+      # ---------- Linux ----------
+      - name: 构建（Linux deb + AppImage）
+        if: matrix.kind == 'linux'
+        working-directory: app
+        run: npx tauri build --bundles deb,appimage --target ${{ matrix.target }}
+
+      - name: 整理 Linux 产物
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          set -e
+          VER=$(node -p "require('./app/package.json').version")
+          mkdir -p dist-out
+          find "app/src-tauri/target/${{ matrix.target }}/release/bundle" -maxdepth 2 -type f
+          cp "app/src-tauri/target/${{ matrix.target }}/release/bundle/deb/"*.deb "dist-out/Helm_${VER}_amd64.deb"
+          cp "app/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/"*.AppImage "dist-out/Helm_${VER}_x86_64.AppImage"
+          chmod +x "dist-out/Helm_${VER}_x86_64.AppImage"
+          ls -la dist-out
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: helm-${{ matrix.name }}
+          path: dist-out/*
+          if-no-files-found: error

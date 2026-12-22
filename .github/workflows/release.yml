@@ -1,0 +1,92 @@
+name: Release
+
+# 推送 v* 标签（如 v0.98.0）或手动触发：在五个平台/架构上构建发行版，生成校验和与签名更新清单，
+# 然后创建 GitHub Release 并上传全部资产。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的标签名（默认 v<package.json 版本>；已存在则更新该 Release）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建发行版
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.sha }}
+
+  publish:
+    name: 汇总校验和 · 创建 Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: 取版本号并校验标签
+        id: meta
+        shell: bash
+        run: |
+          set -e
+          VER=$(node -p "require('./app/package.json').version")
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+            [ -z "$TAG" ] && TAG="v$VER"
+          fi
+          if [ "$TAG" != "v$VER" ]; then
+            echo "::error::标签 $TAG 与 app/package.json 的版本 $VER 不一致"
+            exit 1
+          fi
+          case "$TAG" in *-*) PRE=true ;; *) PRE=false ;; esac
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+          echo "Helm $VER · tag $TAG · prerelease=$PRE"
+
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v8
+        with:
+          pattern: helm-*
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 SHA256SUMS.txt 与签名更新清单
+        run: |
+          set -e
+          node app/scripts/make-release-feed.mjs dist "${{ steps.meta.outputs.version }}" "${{ github.repository }}" "${{ steps.meta.outputs.tag }}"
+          echo "---- dist ----"
+          ls -la dist
+          echo "---- SHA256SUMS.txt ----"
+          cat dist/SHA256SUMS.txt
+          echo "---- feed.txt ----"
+          cat dist/feed.txt
+
+      - name: 创建或更新 GitHub Release
+        uses: softprops/action-gh-release@v3.1.0
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Helm ${{ steps.meta.outputs.version }}
+          draft: false
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: true
+          files: dist/*
