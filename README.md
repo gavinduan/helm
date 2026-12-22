@@ -173,6 +173,7 @@ helm/
 | [工具目录](./docs/TOOLS.md) | 44 个原生工具：分组、契约、权限 |
 | [自动更新](./docs/UPDATE.md) | 签名更新清单格式与校验流程 |
 | [应用说明](./app/README.md) | 真身功能表、源码结构、已知缺口 |
+| [贡献指南](./CONTRIBUTING.md) | 跨平台开发约定（v0.99.0 起所有改动兼顾 Windows / macOS / Linux）与提 PR 检查清单 |
 
 `prototype/index.html` 是早期用浏览器打开即可点的设计原型，保留了完整交互演示；真身在 `app/`。
 
@@ -183,6 +184,8 @@ helm/
 - `npx vue-tsc --noEmit` 通过；改动纯函数时同步更新它内嵌的自测断言；
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib` 通过；
 - 新功能在 [更新日志](./docs/CHANGELOG.md) 或相关文档里写明行为与已知限制。
+
+贡献代码前请先读 [跨平台开发约定](./CONTRIBUTING.md)：**以 v0.99.0 为基准，之后每个改动都要同时兼顾 Windows / macOS / Linux**，不能只在其中一个平台可用。
 
 ## 致谢与许可
 

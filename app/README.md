@@ -161,6 +161,7 @@ app/
 1. **UI 不碰文件与 SQL。** 任何数据都经 `invoke()`；`lib/ipc.ts` 是唯一进口。
 2. **command 一律 `Result<T, String>`。** 前端 catch 到就 toast，不写 `if (!res.ok)`。
 3. **视觉以原型为准。** 新 token 先写进 `docs/DESIGN.md`，再进 `tokens.css`。
+4. **全平台优先（v0.99.0 起）。** 新功能、修复都要同时兼顾 Windows / macOS / Linux：`#[cfg(windows)]` 之外必须有真实实现，不写只在一个平台可用的 UI 或路径；详见仓库根 [CONTRIBUTING.md](../CONTRIBUTING.md) 的「跨平台开发约定」。
 
 ## 已知缺口（下一步）
 
