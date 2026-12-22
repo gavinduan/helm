@@ -52,7 +52,7 @@ jobs:
           - name: Windows
             os: windows-latest
           - name: macOS
-            os: macos-latest
+            os: macos-15-intel
           - name: Linux
             os: ubuntu-22.04
     runs-on: ${{ matrix.os }}
@@ -95,7 +95,7 @@ jobs:
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
           - name: macOS arm64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
           - name: macOS x64
             os: macos-15-intel
