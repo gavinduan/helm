@@ -2363,6 +2363,9 @@ mod tests {
         let db = db::open_at(&dir, true).unwrap();
         let work = dir.join("work");
         fs::create_dir_all(&work).unwrap();
+        // 统一成长路径：GitHub runner 的 TEMP 是 8.3 短路径（RUNNER~1），而 abs_norm 会
+        // canonicalize 成长路径；让测试的期望路径与实现同一口径，避免平台相关的假失败。
+        let work = strip_verbatim(&fs::canonicalize(&work).unwrap());
         (db, dir, work)
     }
 

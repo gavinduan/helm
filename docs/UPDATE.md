@@ -66,6 +66,17 @@ fs.writeFileSync(out, `${body}签名: ${sig}\n`, "utf8");
 
 然后：设置 → 通用 → 更新 → 清单地址填这份清单的路径或 URL → 保存 → 检查更新。
 
+
+## GitHub Actions 发版自动生成清单（v0.98.0 起）
+
+推送与 `app/package.json` 版本一致的标签（如 `v0.98.0`）或在 Actions 里手动触发 **Release** 工作流，五平台构建完成后 `release.yml` 的 publish 任务会运行 `app/scripts/make-release-feed.mjs`，把以下文件一起放进 GitHub Release：
+
+- `SHA256SUMS.txt`：该版本全部发行版资产的 SHA-256（每行 `<sha256>  <文件名>`）。
+- `feed.txt`：指向 **arm64** 安装包 `Helm_<version>_arm64-setup.exe` 的已签名更新清单。
+- `feed-x64.txt`：指向 **x64** 安装包 `Helm_<version>_x64-setup.exe` 的已签名更新清单。
+
+两个清单用同一把开发私钥（上面的公开种子）签名；x64 客户端把 设置 → 通用 → 更新 的清单地址填 `feed-x64.txt` 的 Release 下载 URL 即可——程序下载时落盘名固定叫 `Helm_<latest>_arm64-setup.exe` 只是文件名，内容就是清单 URL 指向的 x64 安装包。换成发布级密钥后，同时把种子放进发布环境或改 `make-release-feed.mjs` 读环境变量。
+
 ## 换发布密钥
 
 1. 生成新的 32 字节种子（如 `crypto.randomBytes(32)`），写进发布环境（不进仓库）。

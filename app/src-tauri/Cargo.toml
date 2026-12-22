@@ -60,6 +60,7 @@ windows = { version = "0.57", features = [
 # 开机启动：只读写 HKCU\...\Run 里的一个值，不值得为它引一整个 autostart 插件。
 winreg = "0.52"
 keyring = { version = "3", features = ["windows-native"] }
+
 # 模型连通性测试（ARCHITECTURE §17.2 的 model.test）。
 # 为什么不在 WebView 里 fetch：浏览器能连的服务商和 Rust 能连的不是一回事
 # （跨域策略、企业代理、证书），而将来 SSE 流式输出本来就只能在 Rust 侧读。
@@ -102,14 +103,14 @@ pdf-extract = "0.12"
 
 # API Key 进系统凭据管理器，不进数据库（ARCHITECTURE §17.2）：
 # 整个数据目录拷给别人也不该泄露 Key。keyring 默认不带任何平台后端——必须显式按平台启用：
-# Windows 走 Credential Manager，macOS 走 Keychain，Linux 走 Secret Service（纯 Rust 加密，免 OpenSSL 头文件）。
+# Windows 走 Credential Manager（见上面的 windows 目标表），macOS 走 Keychain，
+# Linux 走 Secret Service（dbus-secret-service + 纯 Rust 加密；vendored 静态编 OpenSSL，免系统头文件）。
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
-
 
 [profile.dev]
 incremental = true
