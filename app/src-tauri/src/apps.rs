@@ -2264,7 +2264,7 @@ mod tests {
         assert_eq!((a.launch_count, a.last_launched_at), (0, None));
 
         // 同一个文件（大小写不敏感）不能再加，名字照旧。
-        let named = add_manual(&db, Some("  自定义名  "), &format!("{}", raw.to_uppercase())).unwrap_err();
+        let named = add_manual(&db, Some("  自定义名  "), &upper_raw).unwrap_err();
         assert!(named.contains("已经在速达里了：「My Tool」"), "{named}");
 
         // 不同文件 + 自定义名字：名字去空格后入库。
