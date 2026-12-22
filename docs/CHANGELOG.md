@@ -13,13 +13,13 @@
 - 速达（`apps.rs` / `icons.rs`）：macOS 扫描 `/Applications`、`/System/Applications`、`~/Applications` 的 `.app`（纯文本解析 `Info.plist` 找 `CFBundleExecutable`，二进制 plist 回退 `Contents/MacOS` 唯一可执行文件），`open -- <path>` 拉起，`sips` 把 `.icns` 转 PNG 图标（失败退纯 Rust 生成的圆角渐变占位图）；Linux 扫描 XDG 数据目录 `applications/` 的 `.desktop`（只读 `[Desktop Entry]`，`Name[zh_CN]` 优先，`Exec` 分词去 `%f/%U` 等字段码，跳过 `Hidden/NoDisplay` / 非 `Application`），`gio launch` 或 `xdg-open` 拉起，图标按 `Icon=` 在 `hicolor` 等主题目录找 PNG / SVG 并用 `rsvg-convert` 渲染；新增 `launch_spec` / `launch_info` / `launch_info_spawn` 与 Unix 手动条目校验；`exe_key_of` / `target_exe_keys` 在非 Windows 不要求 `.exe` 后缀并解析 `.app` / `.desktop` 的真实可执行名用于「已运行就切前台」。
 - 剪贴板与快速粘贴（`clips.rs` / `paste.rs`）：macOS `pbcopy` / `pbpaste` / `osascript` 监听与写入；Linux 有 `WAYLAND_DISPLAY` 优先 `wl-copy` / `wl-paste`，否则 `xclip` / `xsel`；非 Windows `spawn_watcher` 改为 600ms 轮询读文本（FNV 去重、`SUPPRESS` 防回环、按 `recording(db)` 决定记录并发 `clip` 事件）；`paste.rs` 的 `info().supported` 三平台为真，非 Windows `accept_async` / `deliver` 可在无前台句柄时继续，粘贴用 macOS `osascript`（System Events ⌘V）或 Linux `xdotool`（X11）/ `wtype`（Wayland）。
 - 感知与截图（`perceive.rs` / `snip.rs` / `screen.rs`）：新增非 Windows `mod imp`——窗口列表 Linux 解析 `wmctrl -lpG`、macOS 宽松解析 `lsappinfo list`；聚焦 Linux `xdotool windowactivate --sync`、macOS `osascript` frontmost；截屏 macOS `screencapture`，Linux 依次试 `grim` / `scrot` / `gnome-screenshot` / `import` / `xfce4-screenshooter` / `spectacle`；电量 Linux 读 `/sys/class/power_supply/BAT*`、macOS 解析 `pmset -g batt`；网络与磁盘改用 `sysinfo` 跨平台 API；`window_list` / `window_focus` / `screen_capture` / `dry_capture` / `dry_focus` 非 Windows 分支改为真实实现（非 Windows OCR 为空并带 `ocr_error`）；`snip.rs` 非 Windows 抓整屏 PNG 解码为 BGRA；`screen.rs` 非 Windows 用 `set_size` + `set_position`。
-- CI：`.github/workflows/ci.yml` 的 `rust-tests` 从仅 Windows 扩为 Windows（`windows-latest`）/ macOS（`macos-latest`）/ Linux（`ubuntu-22.04`，apt 装 WebKit2GTK 4.1 等依赖）三平台矩阵，各跑 `cargo test --lib --locked`。
+- CI：`.github/workflows/ci.yml` 的 `rust-tests` 从仅 Windows 扩为 Windows（`windows-latest`）/ macOS（`macos-15-intel`）/ Linux（`ubuntu-22.04`，apt 装 WebKit2GTK 4.1 等依赖）三平台矩阵，各跑 `cargo test --lib --locked`。macOS 原本用 `macos-latest` / `macos-15`（都是 arm64），但 Arm64 hosted runner 容量紧张、经常排队 15 分钟拿不到机器，所以统一改到 Intel runner 上（macOS arm64 发行版也由 `macos-15-intel` 交叉编译 `--target aarch64-apple-darwin`）。
 - 文档与版本：六处升 `0.99.0`；设置页与首次引导的 Key 存储说明改为「Windows 凭据管理器 / macOS 钥匙串 / Linux 内核 keyutils」；根 README 的平台支持、技术栈测试数、简介重写；`app/README.md`、`ARCHITECTURE.md` §7.55、`PRODUCT.md` 同步。
 
 **验证**
 
 - 本地 Windows arm64：`cargo test --lib --locked` → **395 passed; 0 failed**（apps 31、icons 12、clips 8、paste 4 等；新增的 `.desktop` / plist / `.app` 扫描、图标候选、URI、xdotool 解析等纯函数测试在 Windows 上也能跑）；`cargo check --lib --target x86_64-unknown-linux-gnu` 交叉类型检查 EXIT 0；`vue-tsc --noEmit` EXIT 0、`npm run selftest` 16 模块 968 断言通过。
-- GitHub Actions（commit `79e11d3`）：三平台 `cargo test --lib` 全部通过；五平台构建校验通过。
+- GitHub Actions（最终提交 `f0b2cfe`，CI run `51103149893`）：前端检查与纯函数自测、三平台 `cargo test --lib`（Windows 395、macOS 386、Linux 386 passed）、五平台构建校验共 9 个 job 全部 success；同提交的 Release 工作流（run `51103169301`）发布 v0.99.0，11 个资产已核对校验和与架构。
 
 **已知限制**
 
