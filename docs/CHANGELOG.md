@@ -18,7 +18,7 @@
 **验证**
 
 - `vue-tsc --noEmit` 通过；`node scripts/selftest.mjs` 17 个纯函数模块 992 项断言通过（v0.100 前 968）。
-- `cargo test --lib --locked` Windows 本地 400 passed（v0.100 新增 4 个：参数拆词与转义、参数 / 目录清理校验、自定义保留参数与目录、序列化键名；另加工作目录优先级）。
+- `cargo test --lib --locked` 三平台 CI（run 51296533017，9 个 job 全 success）：Windows 400 passed、macOS 391 passed、Linux 391 passed；五平台构建校验全部 success（新增 5 个：split_args 引号/转义/未闭合、clean_launch_args / clean_launch_dir 校验、自定义保留参数与目录、序列化键名、pick_launch_dir 优先级）。
 - 真机 CDP（Windows arm64，干净库还原后）：后端 API 21/21、界面 69/69——添加带参数 + 工作目录的绿色软件并启动确认真实收到参数且工作目录正确、自定义面板改 / 清参数与目录、编辑面板改名换路径保留设置、Esc 不建行、只填参数默认名、扫描条目补参数并清回、隐藏区卡片仍带标记可恢复。
 
 **已知限制**

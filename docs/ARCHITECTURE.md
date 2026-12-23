@@ -2954,7 +2954,7 @@ v0.59 的手动添加只收「路径 + 显示名」：路径必须带 .exe / .ln
 
 - cargo test --lib --locked：400 passed（本地 Windows arm64；原 399 + pick_launch_dir 新测试；其中 apps::tests 36 个）。vue-tsc --noEmit EXIT 0；npm run selftest：17 模块 992 断言全过（新增 appManual.ts 24 项）。
 - 真机 CDP 验收（Windows 11 arm64，helm/Helm.exe 0.100.0，%APPDATA%\Helm\app.db 干净库 + 临时 .cmd 夹具）：v1 后端 / 真启动 21/21（带参数与目录添加、.cmd 内收到的参数与 CWD 正确、扫描到的条目也能加、空白 / 超长 / 控制字符 / 目录不存在 / 目录是文件各被拒且不留半条、不带参数目录的普通手动条目仍可启动且 CWD=程序所在目录、.lnk 自带参数追加语义）；v2 界面 69/69（三面板占位与提示、工作目录不存在红字不建行、添加 / 启动 / 改参数 / 清参数 / 改目录重启生效、未改动「没有改动」、Esc 不建行、默认名取文件 stem、扫描条目加启动参数并清回 null、隐藏区标记与恢复）。截图目检：添加面板（两行输入 + 平台占位与提示）与自定义面板（启动参数 / 工作目录 / 保存启动设置按钮、卡片小标记）显示正常。临时脚本与夹具验收后已删除，用户库还原（663552 B sha256 ae4ca09d…921b）。
-- 全平台：Windows 已真机验收；macOS / Linux 的 split_args / clean_* / pick_launch_dir / unix_launch_info_spawn 逻辑在 Windows 单测与交叉编译覆盖，未在真机运行验收（与 v0.99 同口径，靠 CI 三平台 cargo test --lib 与五平台构建）。
+- 全平台：Windows 已真机验收；macOS / Linux 的 split_args / clean_* / pick_launch_dir / unix_launch_info_spawn 逻辑在 Windows 单测与交叉编译覆盖，未在真机运行验收（与 v0.99 同口径）。CI 结果（提交 `820750e`，run `51296533017`，9 个 job 全 success）：Rust 单测 Windows 400 passed、macOS 391 passed、Linux 391 passed；前端 selftest 17 模块 992 断言；五平台构建校验全部 success。Release run `51296541645`（tag `v0.100.0`）success：发布 11 个资产（Windows x64 / arm64 裸 exe 与 NSIS 安装包、macOS arm64 / x64 dmg、Linux amd64 deb 与 x86_64 AppImage、SHA256SUMS.txt、feed.txt、feed-x64.txt）。
 
 **已知限制（写入 app/README 与 §7.56）**
 
@@ -2962,4 +2962,4 @@ v0.59 的手动添加只收「路径 + 显示名」：路径必须带 .exe / .ln
 - 没有原生文件选择器（未引入 dialog 插件）：路径、参数、目录靠输入或把文件拖入速达页；目录需手填。
 - 工作目录只在直接起程序时生效；Windows 退回让系统激活的 .lnk 仍由系统决定目录；macOS / Linux 填了参数或目录就走精确 argv（.app 不经过 open，Info.plist 的文档 / URL 语义不参与；Linux .desktop 不经 gio launch，Terminal 由自身 terminal_argv 处理）。
 - 参数原样保存，不持久化已拆好的 argv；每次启动重新 split。扫描出来的条目在设置里加的参数只对速达启动生效，Agent 的 app.launch 按 id / 名字匹配也走同一个 apps::launch。
-- macOS / Linux 本版的启动设置只经过 CI 单测与交叉编译，未真机运行验收；发布用 v* 标签触发，本版尚未打标签发版。
+- macOS / Linux 本版的启动设置只经过 CI 单测与交叉编译，未真机运行验收；发布用 v* 标签触发，本版已打 `v0.100.0` 标签并发布。

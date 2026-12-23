@@ -98,7 +98,7 @@ Helm 是一个**本地优先**的跨平台桌面应用（Windows / macOS / Linux
 - **壳与运行时**：Tauri 2 · Rust 2021（`rusqlite` bundled、`sysinfo`、`ureq`、`ed25519-dalek`、`chacha20poly1305` 等）
 - **界面**：Vue 3 · TypeScript · Vite 6，无 UI 框架，全部设计 token 自绘
 - **存储**：SQLite WAL + FTS5，迁移 `M0001`–`M0024`（自动升级）；API Key 走系统凭据管理器
-- **测试与校验**：Rust 单元测试本地 Windows 400 项通过（v0.99.0 时三平台 CI 为 Windows 395 / macOS 386 / Linux 386，差异来自 Windows 专属的 `.lnk` / PE 图标等单测）；前端 `vue-tsc --noEmit` + 17 个纯函数自测模块（992 项断言）；`cargo test --lib` 在三平台 CI 上跑，`vue-tsc` 与五平台构建校验也都在 CI 里跑
+- **测试与校验**：Rust 单元测试三平台 CI 全部通过（v0.100.0：Windows 400 / macOS 391 / Linux 391，差异来自 Windows 专属的 `.lnk` / PE 图标等单测，纯函数单测在任意平台都跑）；前端 `vue-tsc --noEmit` + 17 个纯函数自测模块（992 项断言）；`cargo test --lib` 在三平台 CI 上跑，`vue-tsc` 与五平台构建校验也都在 CI 里跑
 
 ## 从源码运行
 
