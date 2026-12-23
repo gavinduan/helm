@@ -277,8 +277,8 @@ pub fn export(db: &Db) -> Result<ExportInfo, String> {
     )?;
     let apps = read_rows(
         &conn,
-        "SELECT id, name, kind, target, args, icon_path, category, zone, launch_count, last_launched_at, alias, pinned, hidden FROM apps ORDER BY launch_count DESC, id",
-        &["id", "name", "kind", "target", "args", "icon_path", "category", "zone", "launch_count", "last_launched_at", "alias", "pinned", "hidden"],
+        "SELECT id, name, kind, target, args, icon_path, category, zone, launch_count, last_launched_at, alias, pinned, hidden, launch_args, launch_dir FROM apps ORDER BY launch_count DESC, id",
+        &["id", "name", "kind", "target", "args", "icon_path", "category", "zone", "launch_count", "last_launched_at", "alias", "pinned", "hidden", "launch_args", "launch_dir"],
     )?;
     let settings_rows = read_rows(
         &conn,
@@ -589,7 +589,7 @@ struct ImpNote { id: i64, title: String, content: String, pinned: bool, folder_i
 struct ImpTodo { id: i64, title: String, note: Option<String>, due_at: Option<i64>, remind_at: Option<i64>, priority: i64, completed_at: Option<i64>, pinned: bool, repeat_rule: Option<String>, repeat_due_origin: Option<i64>, done_spawned_todo_id: Option<i64>, created_at: i64, updated_at: i64 }
 struct ImpEvent { id: i64, title: String, start_at: i64, end_at: i64, all_day: bool, category: String, note: Option<String>, remind_at: Option<i64>, created_at: i64, updated_at: i64 }
 struct ImpMemory { key: String, value: String, source: String, kind: String, layer: String, conf: f64, pinned: bool, hits: i64, created_at: i64, updated_at: i64 }
-struct ImpApp { id: i64, name: String, kind: String, target: String, args: Option<String>, icon_path: Option<String>, category: Option<String>, zone: Option<String>, launch_count: i64, last_launched_at: Option<i64>, alias: Option<String>, pinned: bool, hidden: bool }
+struct ImpApp { id: i64, name: String, kind: String, target: String, args: Option<String>, icon_path: Option<String>, category: Option<String>, zone: Option<String>, launch_count: i64, last_launched_at: Option<i64>, alias: Option<String>, pinned: bool, hidden: bool, launch_args: Option<String>, launch_dir: Option<String> }
 
 /// 从一份 `helm-export` v1 JSON 回写导入（v0.58）。
 ///
@@ -829,6 +829,9 @@ pub fn import(db: &Db, path: Option<&str>, json_text: Option<&str>) -> Result<Im
             alias: imp_opt_str(o, "alias"),
             pinned: imp_flag(o, "pinned"),
             hidden: imp_flag(o, "hidden"),
+            // v0.100 启动参数 / 工作目录：旧版导出里没有，缺省 = 没设过（按原样启动）。
+            launch_args: imp_opt_str(o, "launch_args"),
+            launch_dir: imp_opt_str(o, "launch_dir"),
         });
     }
 
@@ -935,8 +938,8 @@ pub fn import(db: &Db, path: Option<&str>, json_text: Option<&str>) -> Result<Im
     }
     for (i, a) in apps.iter().enumerate() {
         tx.execute(
-            "INSERT INTO apps(id,name,kind,target,args,icon_path,category,zone,launch_count,last_launched_at,alias,pinned,hidden) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![a.id, a.name, a.kind, a.target, a.args, a.icon_path, a.category, a.zone, a.launch_count, a.last_launched_at, a.alias, a.pinned as i64, a.hidden as i64],
+            "INSERT INTO apps(id,name,kind,target,args,icon_path,category,zone,launch_count,last_launched_at,alias,pinned,hidden,launch_args,launch_dir) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![a.id, a.name, a.kind, a.target, a.args, a.icon_path, a.category, a.zone, a.launch_count, a.last_launched_at, a.alias, a.pinned as i64, a.hidden as i64, a.launch_args, a.launch_dir],
         )
         .map_err(|e| format!("写回第 {} 条速达失败：{e}", i + 1))?;
     }
@@ -1198,6 +1201,8 @@ mod tests {
         conn.execute("INSERT INTO apps(name,kind,target,args,icon_path,category,zone,launch_count,last_launched_at) VALUES (?1,?2,?3,NULL,NULL,NULL,NULL,?4,NULL)", params!["终端", "exe", "cmd.exe", 3i64]).unwrap();
         // v0.97：导出 / 导入要带上速达自定义（别名、置顶、隐藏）；旧导出没这三列时回默认。
         conn.execute("UPDATE apps SET alias=?1, pinned=1, hidden=1 WHERE name=?2", params!["记事本（改）", "记事本"]).unwrap();
+        // v0.100：启动参数与工作目录也随导出 / 导入回来（终端那条带参数与工作目录）。
+        conn.execute("UPDATE apps SET launch_args=?1, launch_dir=?2 WHERE name=?3", params!["/k chcp 65001 -- \"带空格 的参数\"", "C:\\Windows", "终端"]).unwrap();
         conn.execute("INSERT INTO clips(kind,content,image_path,hash,created_at,pinned) VALUES ('text','剪贴板正文',NULL,'hash-a',123,0)", []).unwrap();
         drop(conn);
         db::setting_set(db, "layout", "{\"version\":1,\"cards\":[\"clock\",\"today\"]}").unwrap();

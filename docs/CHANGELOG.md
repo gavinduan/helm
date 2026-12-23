@@ -1,7 +1,33 @@
 # 更新日志 · Helm
 
-> 这里保存 Helm 从 v0.3 到 v0.99 的逐版本开发记录（原 `README.md` 的全文 + 之后的逐版本记录），按时间倒序排列。
+> 这里保存 Helm 从 v0.3 到 v0.100 的逐版本开发记录（原 `README.md` 的全文 + 之后的逐版本记录），按时间倒序排列。
 > 项目介绍、下载与快速开始请看根目录的 [README](../README.md)。
+
+---
+## v0.100 速达绿色软件：启动参数与工作目录（全平台）
+
+**做了什么**
+
+- 手动添加绿色软件不再只能「点一下就跑」：速达页「＋ 添加应用」面板、手动条目的编辑面板（✎）、以及任意条目（含扫描 / 系统 / 隐藏区）的 ⋯ 自定义面板都能填两个可选项——**启动参数**（如 `--portable --lang zh`，≤1000 字，不能含换行 / 控制字符）与**工作目录**（必须是磁盘上已存在的文件夹，≤500 字，过长的目录当场报错）。留空 = 清掉该项，回到默认。
+- 后端 `apps.rs`：新增 `clean_launch_args` / `clean_launch_dir` / `pick_launch_dir` / `split_args`（纯函数，空白分词，双引号内保留空白并支持 `\"` `\\` 转义，单引号内字面量，引号未闭合给出人话错误）；`add_manual_with` / `update_manual_with` / `shell_open_with` 收 `args` 与 `work_dir`；`AppCustomize` 加 `args` / `work_dir`（`None` 不改、`Some("")` 清空）；`App` 新增 `launch_args` / `launch_dir` 两字段。
+- Windows 拉起：绿色软件的启动参数追加在 .lnk 自带参数之后；工作目录优先用用户填的，其次用快捷方式自带的工作目录 / 程序所在目录——**直接启动的 .exe / .bat / .cmd 不填工作目录时默认在程序自己的文件夹里跑**（绿色软件读同目录配置 / 数据的关键）。
+- macOS / Linux 拉起：只要填了参数或工作目录就走精确 argv（`.app` 的 `Contents/MacOS/…`、`.desktop` 的 `Exec` + `Path=` + `Terminal=`、普通可执行文件自身）；两项都不填时沿用原来的 `open --` / `gio launch` / `xdg-open`，不改变旧行为。
+- 数据：迁移 `M0024` 给 `apps` 表加 `launch_args` / `launch_dir` 两列（可空）；整库导出 / 导入由 13 列升到 15 列，旧导出缺这两列时按 `NULL` 处理。命令仍是 190 个（`app_add` / `app_update` / `app_customize` 增参，不新增命令）。
+- 前端：新 `lib/appManual.ts`（24 项断言）按平台给出占位与提示（Windows 收 `.exe / .lnk / .bat / .cmd`，macOS 收 `.app / 可执行文件 / .sh`，Linux 收 `.desktop / 可执行文件`）；`AppsView.vue` 三个面板接入参数 / 目录输入与「保存启动设置」按钮；卡片加小标记「带参数」「指定目录」与 tooltip 提示；`ipc.ts` 的 `AppItem` 加两字段并补齐 mock 的校验 / 清空逻辑。
+
+**验证**
+
+- `vue-tsc --noEmit` 通过；`node scripts/selftest.mjs` 17 个纯函数模块 992 项断言通过（v0.100 前 968）。
+- `cargo test --lib --locked` Windows 本地 400 passed（v0.100 新增 4 个：参数拆词与转义、参数 / 目录清理校验、自定义保留参数与目录、序列化键名；另加工作目录优先级）。
+- 真机 CDP（Windows arm64，干净库还原后）：后端 API 21/21、界面 69/69——添加带参数 + 工作目录的绿色软件并启动确认真实收到参数且工作目录正确、自定义面板改 / 清参数与目录、编辑面板改名换路径保留设置、Esc 不建行、只填参数默认名、扫描条目补参数并清回、隐藏区卡片仍带标记可恢复。
+
+**已知限制**
+
+- 还没有原生文件选择器：路径 / 目录都是输入框或把程序文件拖到速达页。
+- 参数仅在引号内支持反斜杠转义；引号外的反斜杠是转义符，Windows 路径请用双引号包住（如 `--dir="C:\Tools\app"`）。
+- 工作目录填了就必须已存在（不会替你创建）；程序路径本身仍要求是存在的文件。
+- 回退到系统 ShellExecute 的 .lnk（解析不出可用 exe 的 AppX / 坏快捷方式）由系统自己决定工作目录。
+- macOS / Linux 的拉起走 CI 单测与纯函数测试，尚未在真机上逐项点击验收。
 
 ---
 ## v0.99 全平台兼容 · macOS / Linux 主体系统集成 · CI 三平台跑 Rust 单测

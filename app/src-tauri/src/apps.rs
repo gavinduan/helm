@@ -33,6 +33,12 @@ pub struct App {
     /// v0.97 自定义：隐藏（不出现在 app_list / app_search / 常用 / dock，行还在，可恢复）。
     #[serde(default)]
     pub hidden: bool,
+    /// v0.100：用户填写的启动参数（追加在程序自带参数之后；None/空 = 不加）。
+    #[serde(default)]
+    pub launch_args: Option<String>,
+    /// v0.100：工作目录（None = 用程序自己的目录）。只对磁盘上存在的目录有效，由后端校验。
+    #[serde(default)]
+    pub launch_dir: Option<String>,
 }
 
 impl App {
@@ -73,6 +79,8 @@ fn row_to_app(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
         alias: row.get(7)?,
         pinned: row.get::<_, i64>(8)? != 0,
         hidden: row.get::<_, i64>(9)? != 0,
+        launch_args: row.get(10)?,
+        launch_dir: row.get(11)?,
     })
 }
 
@@ -269,7 +277,7 @@ pub fn by_id(db: &Db, id: i64) -> Result<Option<App>, String> {
     let conn = db.lock()?;
     let r = conn
         .query_row(
-            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden FROM apps WHERE id=?1",
+            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden, launch_args, launch_dir FROM apps WHERE id=?1",
             params![id],
             row_to_app,
         )
@@ -304,7 +312,7 @@ pub fn list(db: &Db, limit: i64) -> Result<Vec<App>, String> {
     let conn = db.lock()?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden FROM apps
+            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden, launch_args, launch_dir FROM apps
              WHERE hidden = 0
              ORDER BY pinned DESC, launch_count DESC, last_launched_at DESC,
                       CASE WHEN kind='system' THEN 1 ELSE 0 END,
@@ -324,7 +332,7 @@ pub fn search(db: &Db, q: &str, limit: i64) -> Result<Vec<App>, String> {
     let like = format!("%{}%", q.trim());
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden FROM apps
+            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden, launch_args, launch_dir FROM apps
              WHERE hidden = 0 AND (name LIKE ?1 COLLATE NOCASE OR COALESCE(alias,'') LIKE ?1 COLLATE NOCASE)
              ORDER BY pinned DESC, launch_count DESC, name ASC LIMIT ?2",
         )
@@ -341,7 +349,7 @@ pub fn hidden_list(db: &Db) -> Result<Vec<App>, String> {
     let conn = db.lock()?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden FROM apps
+            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden, launch_args, launch_dir FROM apps
              WHERE hidden = 1
              ORDER BY pinned DESC, launch_count DESC, last_launched_at DESC, name ASC",
         )
@@ -357,6 +365,14 @@ pub fn hidden_list(db: &Db) -> Result<Vec<App>, String> {
 /// 单独一个函数是为了让 launch 读起来只有「校验 → 打开 → 记账」三句。
 #[cfg(windows)]
 pub fn shell_open(target: &str) -> Result<(), String> {
+    shell_open_with(target, None, None)
+}
+
+/// v0.100：带「用户填写的启动参数 / 工作目录」的 ShellExecuteW 打开。
+/// - extra_args：追加在程序自带参数（.lnk 里解析出来的）之后；None/空白 = 不加。
+/// - extra_dir：作为工作目录（lpDirectory）；None/空白 = 用解析出来的目录（直接起 exe 时就是程序自己的目录）。
+#[cfg(windows)]
+pub fn shell_open_with(target: &str, extra_args: Option<&str>, extra_dir: Option<&str>) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -374,9 +390,25 @@ pub fn shell_open(target: &str) -> Result<(), String> {
     let resolved = if trim_target.to_lowercase().ends_with(".lnk") { resolve_lnk_full(trim_target) } else { None };
     // v0.97：快捷方式解析出的 exe 不存在（旧版 Windows Media Player 那种带 Desktop\ 前缀的坏
     // 链接），也退回 .lnk 本身交给 ShellExecuteW 自己激活——系统会按快捷方式里的其余信息再试一次。
-    let (file_s, params_s, dir_s) = match resolved {
-        Some(lt) if is_launchable_exe(&lt.exe) && Path::new(&lt.exe).exists() => (lt.exe, lt.args, lt.dir),
-        _ => (trim_target.to_string(), String::new(), String::new()),
+    let (file_s, base_params, base_dir, resolved_direct) = match resolved {
+        Some(lt) if is_launchable_exe(&lt.exe) && Path::new(&lt.exe).exists() => (lt.exe, lt.args, lt.dir, true),
+        // .lnk 解析不出可用的 exe：退回把 .lnk 本身交给系统激活，工作目录也交回系统。
+        Some(_) => (trim_target.to_string(), String::new(), String::new(), false),
+        // 根本不是 .lnk：直接就是 .exe / .bat / .cmd（手动添加的绿色软件走这里）。
+        None => (trim_target.to_string(), String::new(), String::new(), true),
+    };
+    // v0.100：用户参数追加在程序自带参数之后；用户工作目录优先于解析出来的目录。
+    let params_s = match extra_args.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(e) if base_params.trim().is_empty() => e.to_string(),
+        Some(e) => format!("{} {}", base_params.trim(), e),
+        None => base_params,
+    };
+    // v0.100：都没给工作目录时，直接起某个程序（手动添加的绿色软件、解析出的 .lnk 目标）就用
+    // 程序自己所在的文件夹——不再沿用 Helm 进程的当前目录；.lnk 退回 ShellExecuteW 时仍交给系统处理。
+    let dir_s = if resolved_direct {
+        pick_launch_dir(extra_dir, &base_dir, &file_s)
+    } else {
+        extra_dir.map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("").to_string()
     };
     let file = wide(&file_s);
     let dir = wide(&dir_s);
@@ -473,7 +505,7 @@ pub fn launch(db: &Db, id: i64) -> Result<LaunchOut, String> {
     let app = {
         let conn = db.lock()?;
         conn.query_row(
-            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden FROM apps WHERE id=?1",
+            "SELECT id, name, kind, target, category, launch_count, last_launched_at, alias, pinned, hidden, launch_args, launch_dir FROM apps WHERE id=?1",
             params![id],
             row_to_app,
         )
@@ -491,7 +523,10 @@ pub fn launch(db: &Db, id: i64) -> Result<LaunchOut, String> {
         return Ok(LaunchOut { app, switched: true, window_title: Some(hit.title) });
     }
 
-    shell_open(&app.target)
+    // v0.100：带用户填写的启动参数 / 工作目录时走 shell_open_with；都没填保持原来的 shell_open。
+    let extra_args = app.launch_args.as_deref().filter(|s| !s.trim().is_empty());
+    let extra_dir = app.launch_dir.as_deref().filter(|s| !s.trim().is_empty());
+    shell_open_with(&app.target, extra_args, extra_dir)
         .map_err(|e| format!("启动「{}」失败：{e}", app.display_name()))?;
 
     let ts = now_ms();
@@ -826,6 +861,109 @@ fn tidy_target(raw: &str) -> String {
     }
 }
 
+/// v0.100：启动参数的上限（字符）。一条命令行通常远短于这个数；留足空间又避免把离谱的长文存进去。
+pub const MAX_LAUNCH_ARGS: usize = 1000;
+/// v0.100：工作目录的上限（字符）。
+pub const MAX_LAUNCH_DIR: usize = 500;
+
+/// v0.100：清理启动参数。去首尾空白；空 = None（不存空串）。换行 / 控制字符直接拒（参数串是一行）。
+/// 不解析、不拆词：Windows 原样交给 ShellExecuteW 的 lpParameters，Unix 启动时按 shell 规则拆成 argv。
+pub fn clean_launch_args(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return Err("启动参数不能包含换行或控制字符".into());
+    }
+    if t.chars().count() > MAX_LAUNCH_ARGS {
+        return Err(format!("启动参数最多 {MAX_LAUNCH_ARGS} 个字"));
+    }
+    Ok(Some(t.to_string()))
+}
+
+/// v0.100：清理工作目录。去首尾空白、去包裹引号；空 = None（用程序自己的目录）。
+/// 给了就必须是磁盘上已经存在的文件夹（写错路径时当场说清楚，而不是等启动才失败）。
+pub fn clean_launch_dir(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let t = tidy_target(raw);
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return Err("工作目录不能包含换行或控制字符".into());
+    }
+    if t.chars().count() > MAX_LAUNCH_DIR {
+        return Err(format!("工作目录最多 {MAX_LAUNCH_DIR} 个字"));
+    }
+    let p = Path::new(&t);
+    let meta = std::fs::metadata(p).map_err(|_| format!("工作目录不存在：{t}"))?;
+    if !meta.is_dir() {
+        return Err(format!("工作目录不是文件夹：{t}"));
+    }
+    Ok(Some(t))
+}
+
+/// v0.100：把用户填的参数串按 shell 规则拆成 argv（Unix 启动用；纯函数，Windows 单测也能跑）。
+/// 规则：空白分词；双引号内的空白保留，支持 \" \\ 转义；单引号内全部字面量；引号外反斜杠转义下一个字符；
+/// 引号没闭合 / 末尾一个孤零零的反斜杠 → Err（说清楚是参数串的问题）。
+#[allow(dead_code)]
+pub fn split_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has = false; // 当前 token 是否已经开始（区分空串参数 "" 与没有 token）
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if q == '"' && c == '\\' {
+                    match chars.next() {
+                        Some(n) if n == '"' || n == '\\' || n == '$' || n == '`' => cur.push(n),
+                        Some(n) => { cur.push('\\'); cur.push(n); }
+                        None => return Err("启动参数的引号里以反斜杠结尾，后面少了字符".into()),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if has {
+                        out.push(std::mem::take(&mut cur));
+                        has = false;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    has = true;
+                } else if c == '\\' {
+                    match chars.next() {
+                        Some(n) => { cur.push(n); has = true; }
+                        None => return Err("启动参数以反斜杠结尾，后面少了字符".into()),
+                    }
+                } else {
+                    cur.push(c);
+                    has = true;
+                }
+            }
+        }
+    }
+    if let Some(q) = quote {
+        return if q == '"' {
+            Err("启动参数里有一个双引号没闭合".into())
+        } else {
+            Err("启动参数里有一个单引号没闭合".into())
+        };
+    }
+    if has {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
 /// 手动登记用的路径校验（Windows）：绝对路径、只收 .exe / .lnk / .bat / .cmd、必须是已存在的文件。
 #[cfg(windows)]
 fn validate_manual_target(target: &str) -> Result<(), String> {
@@ -864,11 +1002,25 @@ fn validate_manual_target(target: &str) -> Result<(), String> {
 /// 手动添加（v0.59）：登记一个开始菜单扫不到的绿色软件 / 快捷方式。
 /// 只记路径，不复制文件；名字可不填，默认取文件名（不带扩展名）。
 pub fn add_manual(db: &Db, name: Option<&str>, target: &str) -> Result<App, String> {
+    add_manual_with(db, name, target, None, None)
+}
+
+/// 手动添加（v0.100）：在上面基础上可带启动参数与工作目录（都可不填）。
+/// args / work_dir 的校验与清理见 clean_launch_args / clean_launch_dir。
+pub fn add_manual_with(
+    db: &Db,
+    name: Option<&str>,
+    target: &str,
+    args: Option<&str>,
+    work_dir: Option<&str>,
+) -> Result<App, String> {
     let target = tidy_target(target);
     if target.is_empty() {
         return Err("还没有填程序路径".into());
     }
     validate_manual_target(&target)?;
+    let launch_args = clean_launch_args(args)?;
+    let launch_dir = clean_launch_dir(work_dir)?;
     let p = Path::new(&target);
     let derived = p
         .file_stem()
@@ -896,8 +1048,8 @@ pub fn add_manual(db: &Db, name: Option<&str>, target: &str) -> Result<App, Stri
         return Err(format!("已经在速达里了：「{old}」"));
     }
     conn.execute(
-        "INSERT INTO apps (name, kind, target, category) VALUES (?1, 'manual', ?2, NULL)",
-        params![name, target],
+        "INSERT INTO apps (name, kind, target, category, launch_args, launch_dir) VALUES (?1, 'manual', ?2, NULL, ?3, ?4)",
+        params![name, target, launch_args, launch_dir],
     )
     .map_err(|e| e.to_string())?;
     let id = conn.last_insert_rowid();
@@ -912,6 +1064,8 @@ pub fn add_manual(db: &Db, name: Option<&str>, target: &str) -> Result<App, Stri
         alias: None,
         pinned: false,
         hidden: false,
+        launch_args,
+        launch_dir,
     })
 }
 
@@ -938,6 +1092,19 @@ pub fn remove_manual(db: &Db, id: i64) -> Result<App, String> {
 /// 文件不复制也不移动，只改登记；launch_count / last_launched_at 这些使用记录保留。
 /// 名字留空是错误（手动条目必须有个显示名），路径留空则是「没有填程序路径」。
 pub fn update_manual(db: &Db, id: i64, name: Option<&str>, target: Option<&str>) -> Result<App, String> {
+    update_manual_with(db, id, name, target, None, None)
+}
+
+/// v0.100：编辑手动条目的完整版——名字、路径、启动参数、工作目录都可改；没传（None）的保持原样，
+/// 参数 / 工作目录传空串表示清掉。使用记录（launch_count / last_launched_at）保留。
+pub fn update_manual_with(
+    db: &Db,
+    id: i64,
+    name: Option<&str>,
+    target: Option<&str>,
+    args: Option<&str>,
+    work_dir: Option<&str>,
+) -> Result<App, String> {
     let old = by_id(db, id)?.ok_or_else(|| format!("没有 id={id} 的应用"))?;
     if old.kind != "manual" {
         return Err(format!(
@@ -980,12 +1147,20 @@ pub fn update_manual(db: &Db, id: i64, name: Option<&str>, target: Option<&str>)
             return Err(format!("这个路径已经在速达里了：「{other}」"));
         }
     }
+    let new_args = match args {
+        Some(raw) => clean_launch_args(Some(raw))?,
+        None => old.launch_args.clone(),
+    };
+    let new_dir = match work_dir {
+        Some(raw) => clean_launch_dir(Some(raw))?,
+        None => old.launch_dir.clone(),
+    };
     let path_changed = new_target != old.target;
     {
         let conn = db.lock()?;
         conn.execute(
-            "UPDATE apps SET name=?2, target=?3 WHERE id=?1",
-            params![id, new_name, new_target],
+            "UPDATE apps SET name=?2, target=?3, launch_args=?4, launch_dir=?5 WHERE id=?1",
+            params![id, new_name, new_target, new_args, new_dir],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1036,6 +1211,8 @@ pub fn import_paths(db: &Db, paths: &[String]) -> Result<ImportOutcome, String> 
 /// - pinned：置顶（常用/全部里排最前）。
 /// - hidden：隐藏（从 app_list / app_search / 常用 / dock 里收起；行还在，「已隐藏」区可恢复）。
 /// 对扫描出来的与手动添加的条目都生效；只改速达的登记，不动磁盘上的程序文件，也不影响扫描（scan 只更新 name/category/kind）。
+/// v0.100：再加 args（启动参数，空串 = 清掉）与 work_dir（工作目录，空串 = 清掉，回到程序自己的目录），
+/// 扫描出来的 exe / .desktop 条目也能加启动参数。
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct AppCustomize {
     #[serde(default)]
@@ -1044,6 +1221,10 @@ pub struct AppCustomize {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub hidden: Option<bool>,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub work_dir: Option<String>,
 }
 
 pub fn customize(db: &Db, id: i64, patch: &AppCustomize) -> Result<App, String> {
@@ -1062,12 +1243,24 @@ pub fn customize(db: &Db, id: i64, patch: &AppCustomize) -> Result<App, String> 
     };
     let new_pinned = patch.pinned.unwrap_or(old.pinned);
     let new_hidden = patch.hidden.unwrap_or(old.hidden);
-    let changed = new_alias != old.alias || new_pinned != old.pinned || new_hidden != old.hidden;
+    let new_args: Option<String> = match &patch.args {
+        Some(raw) => clean_launch_args(Some(raw))?,
+        None => old.launch_args.clone(),
+    };
+    let new_dir: Option<String> = match &patch.work_dir {
+        Some(raw) => clean_launch_dir(Some(raw))?,
+        None => old.launch_dir.clone(),
+    };
+    let changed = new_alias != old.alias
+        || new_pinned != old.pinned
+        || new_hidden != old.hidden
+        || new_args != old.launch_args
+        || new_dir != old.launch_dir;
     if changed {
         let conn = db.lock()?;
         conn.execute(
-            "UPDATE apps SET alias=?2, pinned=?3, hidden=?4 WHERE id=?1",
-            params![id, new_alias, new_pinned as i64, new_hidden as i64],
+            "UPDATE apps SET alias=?2, pinned=?3, hidden=?4, launch_args=?5, launch_dir=?6 WHERE id=?1",
+            params![id, new_alias, new_pinned as i64, new_hidden as i64, new_args, new_dir],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1076,12 +1269,12 @@ pub fn customize(db: &Db, id: i64, patch: &AppCustomize) -> Result<App, String> 
 
 /// 隐藏 / 恢复的简写。
 pub fn set_hidden(db: &Db, id: i64, hidden: bool) -> Result<App, String> {
-    customize(db, id, &AppCustomize { alias: None, pinned: None, hidden: Some(hidden) })
+    customize(db, id, &AppCustomize { alias: None, pinned: None, hidden: Some(hidden), ..Default::default() })
 }
 
 /// 置顶 / 取消置顶的简写。
 pub fn set_pinned(db: &Db, id: i64, pinned: bool) -> Result<App, String> {
-    customize(db, id, &AppCustomize { alias: None, pinned: Some(pinned), hidden: None })
+    customize(db, id, &AppCustomize { alias: None, pinned: Some(pinned), hidden: None, ..Default::default() })
 }
 
 
@@ -1890,7 +2083,8 @@ fn terminal_argv(program: &str, args: &[String], terminal: bool) -> Vec<String> 
 
 /// 精确 argv 的拉起（不经过 desktop 的 .desktop，不经 open/xdg-open）：macOS 直接起 .app 内的可执行文件，
 /// 并把它放在正确的工作目录；Linux 起 Exec 的程序（Terminal=true 套终端）。
-/// launch() 目前走 shell_open（open / gio launch / xdg-open），这个函数留给调用方需要精确参数时用。
+/// launch() 在没填启动参数 / 工作目录时走 shell_open（open / gio launch / xdg-open）；
+/// 填了就走 unix_launch_info_spawn（本函数的展开版），这个函数留给调用方需要精确参数时用。
 #[allow(dead_code)]
 pub fn launch_info_spawn(info: &LaunchInfo) -> Result<(), String> {
     if info.program.trim().is_empty() {
@@ -2011,24 +2205,87 @@ fn open_command_decide(platform: OpenPlatform, target: &str, has_gio: bool, exec
 /// macOS 的速达拉起：`open` 接手 .app 与文件；手动登记的可执行文件 / 脚本直接起自己。
 #[cfg(target_os = "macos")]
 pub fn shell_open(target: &str) -> Result<(), String> {
-    let (program, args, dir) = open_command_for(OpenPlatform::Macos, target, false)?;
-    spawn_detached(&program, &args, dir.as_deref())
+    shell_open_with(target, None, None)
+}
+
+/// v0.100：带启动参数 / 工作目录的 Unix 拉起（macOS 与 Linux 共用同一份实现）。
+/// - 都没填：走原来的 shell_open 规则（.app 用 open、.desktop 用 gio launch / xdg-open、可执行文件直接起）。
+/// - 填了任意一个：按 unix_launch_info 的精确 argv 拉起（.app → Contents/MacOS/<exe>、.desktop → Exec、
+///   可执行文件 → 它自己），用户参数经 split_args 拆成 argv 追加在自带参数之后，工作目录优先用用户填的。
+#[cfg(target_os = "macos")]
+pub fn shell_open_with(target: &str, extra_args: Option<&str>, extra_dir: Option<&str>) -> Result<(), String> {
+    let extra_args = extra_args.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let extra_dir = extra_dir.map(|s| s.trim()).filter(|s| !s.is_empty());
+    if extra_args.is_none() && extra_dir.is_none() {
+        let (program, args, dir) = open_command_for(OpenPlatform::Macos, target, false)?;
+        return spawn_detached(&program, &args, dir.as_deref());
+    }
+    unix_launch_info_spawn(target, extra_args, extra_dir)
+}
+
+/// v0.100：决定实际使用的工作目录。优先级：用户填的 > 程序自带 / 解析出的目录（非空）> 程序自己所在的文件夹。
+/// 绿色软件（往往带一堆同级数据文件）不填工作目录时就在自己目录里跑，不再沿用 Helm 的当前目录。
+#[allow(dead_code)]
+fn pick_launch_dir(extra_dir: Option<&str>, base_dir: &str, program: &str) -> String {
+    if let Some(d) = extra_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return d.to_string();
+    }
+    if !base_dir.trim().is_empty() {
+        return base_dir.to_string();
+    }
+    Path::new(program.trim_matches('"'))
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+/// v0.100：把「目标 + 用户参数 + 工作目录」变成一次精确 argv 拉起（纯逻辑：只读文件系统，不按平台 cfg 掉，Windows 单测也能跑）。
+/// 规则见 shell_open_with（macOS）。
+#[allow(dead_code)]
+fn unix_launch_info_spawn(target: &str, extra_args: Option<&str>, extra_dir: Option<&str>) -> Result<(), String> {
+    let info = unix_launch_info(target).ok_or_else(|| format!("找不到可启动的程序：{}", target.trim()))?;
+    let mut args = info.args.clone();
+    if let Some(raw) = extra_args {
+        args.extend(split_args(raw)?);
+    }
+    // v0.100：工作目录优先级 —— 用户填的 > 程序自带（.desktop 的 Path= / .app 的 MacOS 目录）> 程序自己所在的文件夹。
+    let dir = pick_launch_dir(extra_dir, &info.dir, &info.program);
+    let dir = if dir.is_empty() { None } else { Some(dir.as_str()) };
+    if info.terminal {
+        let argv = terminal_argv(&info.program, &args, true);
+        let (prog, rest) = argv.split_first().ok_or_else(|| "没有可执行的程序路径".to_string())?;
+        return spawn_detached(prog, rest, dir);
+    }
+    spawn_detached(&info.program, &args, dir)
 }
 
 /// Linux（以及其它 Unix）的速达拉起：见 open_command_for。
 /// gio 存在但 `gio launch` 起不来（比如 PATH 里是个坏 shim）时，退 xdg-open 再试一次。
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn shell_open(target: &str) -> Result<(), String> {
-    let has_gio = find_on_path("gio");
-    let (program, args, dir) = open_command_for(OpenPlatform::Linux, target, has_gio)?;
-    match spawn_detached(&program, &args, dir.as_deref()) {
-        Ok(()) => Ok(()),
-        Err(e) if program == "gio" => {
-            let t = target.trim().to_string();
-            spawn_detached("xdg-open", &[t], None).map_err(|e2| format!("{e}；xdg-open 也失败：{e2}"))
-        }
-        Err(e) => Err(e),
+    shell_open_with(target, None, None)
+}
+
+/// v0.100：带启动参数 / 工作目录的 Linux 拉起。都没填走原来的 gio launch / xdg-open / 直接执行规则；
+/// 填了任意一个 → 精确 argv（.desktop 的 Exec 参数 + 用户参数；AppImage / 可执行文件直接起自己）。
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn shell_open_with(target: &str, extra_args: Option<&str>, extra_dir: Option<&str>) -> Result<(), String> {
+    let extra_args = extra_args.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let extra_dir = extra_dir.map(|s| s.trim()).filter(|s| !s.is_empty());
+    if extra_args.is_none() && extra_dir.is_none() {
+        let has_gio = find_on_path("gio");
+        let (program, args, dir) = open_command_for(OpenPlatform::Linux, target, has_gio)?;
+        return match spawn_detached(&program, &args, dir.as_deref()) {
+            Ok(()) => Ok(()),
+            Err(e) if program == "gio" => {
+                let t = target.trim().to_string();
+                spawn_detached("xdg-open", &[t], None).map_err(|e2| format!("{e}；xdg-open 也失败：{e2}"))
+            }
+            Err(e) => Err(e),
+        };
     }
+    unix_launch_info_spawn(target, extra_args, extra_dir)
 }
 
 /// Unix 的 XDG 数据目录列表（纯函数，给定环境值）：用户目录在前，去重、只留绝对路径。
@@ -2539,23 +2796,23 @@ mod tests {
             conn.execute("INSERT INTO apps (name, kind, target, category, launch_count) VALUES ('扫出来的', 'lnk', 'C:\\x.lnk', '工具', 9)", []).unwrap();
         }
         // 别名：改显示名，原 name 不变；搜索也能按别名命中。
-        let r = customize(&db, a.id, &AppCustomize { alias: Some("  我的工具  ".into()), pinned: None, hidden: None }).unwrap();
+        let r = customize(&db, a.id, &AppCustomize { alias: Some("  我的工具  ".into()), pinned: None, hidden: None, ..Default::default() }).unwrap();
         assert_eq!(r.name, "老名字");
         assert_eq!(r.alias.as_deref(), Some("我的工具"));
         assert_eq!(r.display_name(), "我的工具");
         assert_eq!(search(&db, "我的工具", 10).unwrap().len(), 1);
         assert_eq!(search(&db, "老名字", 10).unwrap().len(), 1, "原名仍能搜到");
         // 别名与原名相同 → 不存 alias；空串 → 清掉自定义。
-        let r = customize(&db, a.id, &AppCustomize { alias: Some("老名字".into()), pinned: None, hidden: None }).unwrap();
+        let r = customize(&db, a.id, &AppCustomize { alias: Some("老名字".into()), pinned: None, hidden: None, ..Default::default() }).unwrap();
         assert_eq!(r.alias, None);
-        let r = customize(&db, a.id, &AppCustomize { alias: Some("新显示名".into()), pinned: None, hidden: None }).unwrap();
+        let r = customize(&db, a.id, &AppCustomize { alias: Some("新显示名".into()), pinned: None, hidden: None, ..Default::default() }).unwrap();
         assert_eq!(r.alias.as_deref(), Some("新显示名"));
-        let r = customize(&db, a.id, &AppCustomize { alias: Some("   ".into()), pinned: None, hidden: None }).unwrap();
+        let r = customize(&db, a.id, &AppCustomize { alias: Some("   ".into()), pinned: None, hidden: None, ..Default::default() }).unwrap();
         assert_eq!(r.alias, None);
         assert_eq!(r.display_name(), "老名字");
         // 校验：控制字符 / 超 40 字；失败不改库。
-        assert!(customize(&db, a.id, &AppCustomize { alias: Some("坏\n名".into()), pinned: None, hidden: None }).unwrap_err().contains("控制字符"));
-        assert!(customize(&db, a.id, &AppCustomize { alias: Some("名".repeat(41)), pinned: None, hidden: None }).unwrap_err().contains("最多 40 个字"));
+        assert!(customize(&db, a.id, &AppCustomize { alias: Some("坏\n名".into()), pinned: None, hidden: None, ..Default::default() }).unwrap_err().contains("控制字符"));
+        assert!(customize(&db, a.id, &AppCustomize { alias: Some("名".repeat(41)), pinned: None, hidden: None, ..Default::default() }).unwrap_err().contains("最多 40 个字"));
         assert_eq!(by_id(&db, a.id).unwrap().unwrap().alias, None);
         // 置顶：排到最前（哪怕扫出来的那条用了 9 次）。
         let before = list(&db, 50).unwrap();
@@ -2581,7 +2838,7 @@ mod tests {
         assert_eq!(list(&db, 50).unwrap()[0].id, a.id);
         // 没传的字段保持原样；改 scanned 行的别名不影响 kind/name/launch_count。
         let scanned = list(&db, 50).unwrap().into_iter().find(|x| x.name == "扫出来的").unwrap();
-        let r = customize(&db, scanned.id, &AppCustomize { alias: Some("扫描应用".into()), pinned: None, hidden: None }).unwrap();
+        let r = customize(&db, scanned.id, &AppCustomize { alias: Some("扫描应用".into()), pinned: None, hidden: None, ..Default::default() }).unwrap();
         assert_eq!((r.kind.as_str(), r.name.as_str(), r.alias.as_deref(), r.launch_count), ("lnk", "扫出来的", Some("扫描应用"), 9));
         assert_eq!(scanned.display_name(), "扫出来的");
         // 未知 id。
@@ -3193,4 +3450,134 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn split_args_splits_quotes_escapes_and_reports_unterminated() {
+        assert!(split_args("").unwrap().is_empty());
+        assert!(split_args("   ").unwrap().is_empty());
+        assert_eq!(split_args("--portable").unwrap(), vec!["--portable"]);
+        assert_eq!(split_args("  --title  \"我的 文档\"  --n 3 ").unwrap(), vec!["--title", "我的 文档", "--n", "3"]);
+        assert_eq!(split_args("'a b' ''").unwrap(), vec!["a b", ""]);
+        assert_eq!(split_args("\"\" x").unwrap(), vec!["", "x"]);
+        assert_eq!(split_args("a\\ b").unwrap(), vec!["a b"], "反斜杠转义空格");
+        assert_eq!(split_args("\"q\\\"x\"").unwrap(), vec!["q\"x"], "双引号内的转义引号");
+        assert_eq!(split_args("\"c:\\tools\\app.exe\"").unwrap(), vec!["c:\\tools\\app.exe"], "双引号里的反斜杠只对 \" \\ $ ` 生效，其余保留");
+        // 引号外的反斜杠转义下一个字符（\T → T）；要保留 Windows 路径里的反斜杠得用双引号包起来（或写 \\）。
+        assert_eq!(split_args(r"--dir=C:\Tools\app").unwrap(), vec!["--dir=C:Toolsapp"]);
+        assert_eq!(split_args(r#"--dir="C:\Tools\app""#).unwrap(), vec![r"--dir=C:\Tools\app"]);
+        assert_eq!(split_args("--x=\"hello\"").unwrap(), vec!["--x=hello"]);
+        assert_eq!(split_args("\"😀 中文\" --k=v").unwrap(), vec!["😀 中文", "--k=v"]);
+        assert_eq!(split_args("\"a\\$b\\`c\\\"d\\e\"").unwrap(), vec!["a$b`c\"d\\e"]);
+        assert!(split_args("\"没闭合").unwrap_err().contains("双引号没闭合"));
+        assert!(split_args("'没闭合").unwrap_err().contains("单引号没闭合"));
+        assert!(split_args("abc \\").unwrap_err().contains("以反斜杠结尾"));
+        assert!(split_args("\"abc\\").unwrap_err().contains("后面少了字符"));
+    }
+
+    #[test]
+    fn clean_launch_args_and_dir_validate_and_trim() {
+        assert_eq!(clean_launch_args(None).unwrap(), None);
+        assert_eq!(clean_launch_args(Some("   ")).unwrap(), None);
+        assert_eq!(clean_launch_args(Some("  --portable  ")).unwrap().as_deref(), Some("--portable"));
+        assert!(clean_launch_args(Some("--a\n--b")).unwrap_err().contains("控制字符"));
+        let max = "a".repeat(MAX_LAUNCH_ARGS);
+        assert_eq!(clean_launch_args(Some(&max)).unwrap().unwrap().len(), MAX_LAUNCH_ARGS);
+        assert!(clean_launch_args(Some(&format!("{max}b"))).unwrap_err().contains("最多 1000 个字"));
+        let dir = tmp_app_dir("launchdir");
+        let d = dir.display().to_string();
+        assert_eq!(clean_launch_dir(None).unwrap(), None);
+        assert_eq!(clean_launch_dir(Some("  ")).unwrap(), None);
+        assert_eq!(clean_launch_dir(Some(&format!("  \"{d}\"  "))).unwrap().as_deref(), Some(d.as_str()));
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(clean_launch_dir(Some(&file.display().to_string())).unwrap_err().contains("不是文件夹"));
+        assert!(clean_launch_dir(Some(&dir.join("gone").display().to_string())).unwrap_err().contains("工作目录不存在"));
+        assert!(clean_launch_dir(Some("a\nb")).unwrap_err().contains("控制字符"));
+        assert!(clean_launch_dir(Some(&"长".repeat(MAX_LAUNCH_DIR + 1))).unwrap_err().contains("最多 500 个字"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manual_entries_keep_launch_args_and_dir_across_add_update_and_customize() {
+        let dir = tmp_app_dir("launchmanual");
+        let db = crate::db::open_at(&dir.join("data"), true).expect("开库");
+        let work = dir.join("work dir");
+        std::fs::create_dir_all(&work).unwrap();
+        let exe = dir.join("green.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        make_exec(&exe);
+        let ws = work.display().to_string();
+        // 添加时带参数与工作目录；名字留空取文件名。
+        let a = add_manual_with(&db, None, &exe.display().to_string(), Some("  --portable  "), Some(&ws)).unwrap();
+        assert_eq!(a.name, "green");
+        assert_eq!(a.launch_args.as_deref(), Some("--portable"));
+        assert_eq!(a.launch_dir.as_deref(), Some(ws.as_str()));
+        let again = by_id(&db, a.id).unwrap().unwrap();
+        assert_eq!((again.launch_args.as_deref(), again.launch_dir.as_deref()), (Some("--portable"), Some(ws.as_str())));
+        // 参数里的控制字符 / 不存在的工作目录当场拒，且不留下半条记录。
+        let other = dir.join("other.exe");
+        std::fs::write(&other, b"MZ").unwrap();
+        make_exec(&other);
+        assert!(add_manual_with(&db, None, &other.display().to_string(), Some("坏\n参数"), None).unwrap_err().contains("控制字符"));
+        assert!(add_manual_with(&db, None, &other.display().to_string(), None, Some(&dir.join("gone").display().to_string())).unwrap_err().contains("工作目录不存在"));
+        assert_eq!(list(&db, 50).unwrap().len(), 1, "失败的那两次不建行");
+        // 旧的三参包装仍可用：不带参数 = 没设过。
+        let b = add_manual(&db, Some("绿"), &other.display().to_string()).unwrap();
+        assert_eq!((b.launch_args.as_deref(), b.launch_dir.as_deref()), (None, None));
+        // 更新：None 保持原样；Some("") 清空；Some(新值) 替换。
+        let kept = update_manual(&db, a.id, Some("改名绿"), None).unwrap();
+        assert_eq!((kept.name.as_str(), kept.launch_args.as_deref(), kept.launch_dir.as_deref()), ("改名绿", Some("--portable"), Some(ws.as_str())));
+        let changed = update_manual_with(&db, a.id, None, None, Some("--portable --debug"), None).unwrap();
+        assert_eq!((changed.launch_args.as_deref(), changed.launch_dir.as_deref()), (Some("--portable --debug"), Some(ws.as_str())));
+        let cleared = update_manual_with(&db, a.id, None, None, Some(""), Some("")).unwrap();
+        assert_eq!((cleared.launch_args.as_deref(), cleared.launch_dir.as_deref()), (None, None));
+        // 扫描出来的条目也能用 app_customize 设参数 / 目录，并能清掉；别名、置顶、隐藏不受影响。
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO apps (name, kind, target, category) VALUES ('扫出来的', 'lnk', 'C:\\x.lnk', '工具')", []).unwrap();
+        }
+        let scanned = list(&db, 50).unwrap().into_iter().find(|x| x.name == "扫出来的").unwrap();
+        let c = customize(&db, scanned.id, &AppCustomize { alias: Some("扫的".into()), args: Some("--flag".into()), work_dir: Some(ws.clone()), ..Default::default() }).unwrap();
+        assert_eq!((c.alias.as_deref(), c.launch_args.as_deref(), c.launch_dir.as_deref()), (Some("扫的"), Some("--flag"), Some(ws.as_str())));
+        let c2 = customize(&db, scanned.id, &AppCustomize { args: Some("".into()), ..Default::default() }).unwrap();
+        assert_eq!((c2.alias.as_deref(), c2.launch_args.as_deref(), c2.launch_dir.as_deref()), (Some("扫的"), None, Some(ws.as_str())));
+        let c3 = customize(&db, scanned.id, &AppCustomize { work_dir: Some("".into()), ..Default::default() }).unwrap();
+        assert_eq!(c3.launch_dir.as_deref(), None);
+        assert!(customize(&db, scanned.id, &AppCustomize { args: Some("坏\n参数".into()), ..Default::default() }).unwrap_err().contains("控制字符"));
+        // 工作目录不是文件夹：经 customize 也拒。
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(customize(&db, scanned.id, &AppCustomize { work_dir: Some(file.display().to_string()), ..Default::default() }).unwrap_err().contains("不是文件夹"));
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manual_app_fields_serialize_with_snake_case_keys_for_frontend_and_export() {
+        let a = App { id: 1, name: "绿".into(), kind: "manual".into(), target: "/x/green".into(), category: None, launch_count: 0, last_launched_at: None, alias: None, pinned: false, hidden: false, launch_args: Some("--portable".into()), launch_dir: Some("/tmp".into()) };
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["launch_args"], "--portable");
+        assert_eq!(v["launch_dir"], "/tmp");
+        let no = App { launch_args: None, launch_dir: None, ..a };
+        let v2 = serde_json::to_value(&no).unwrap();
+        assert!(v2["launch_args"].is_null() && v2["launch_dir"].is_null());
+    }
+
+    /// v0.100：工作目录优先级 —— 用户填的 > 程序自带目录 > 程序所在文件夹。
+    #[test]
+    fn pick_launch_dir_prefers_user_then_program_dir_then_its_folder() {
+        // 用户填了就用用户的，哪怕是相对写的（校验在后端 clean_launch_dir 已保证是存在的目录）。
+        assert_eq!(pick_launch_dir(Some(" /data/work "), "/app/dir", "/app/bin/tool.exe"), "/data/work");
+        // 没填用户目录：有程序自带目录（.lnk 工作目录 / .desktop 的 Path= / .app 的 MacOS 目录）就用它。
+        assert_eq!(pick_launch_dir(None, "/app/dir", "/app/bin/tool.exe"), "/app/dir");
+        assert_eq!(pick_launch_dir(Some("   "), "/app/dir", "/app/bin/tool.exe"), "/app/dir");
+        // 都没有：退回程序所在的文件夹（绿色软件默认在自己目录里跑）。
+        assert_eq!(pick_launch_dir(None, "", "/app/bin/tool.exe"), "/app/bin");
+        assert_eq!(pick_launch_dir(None, "  ", "/app/bin/tool"), "/app/bin");
+        // 没有父目录（裸命令名 / 空串）：给空串，等于不加工作目录。
+        assert_eq!(pick_launch_dir(None, "", "tool"), "");
+        assert_eq!(pick_launch_dir(None, "", ""), "");
+        // Windows 反斜杠路径同样取父目录（反斜杠只在 Windows 上是分隔符）。
+        #[cfg(windows)]
+        assert_eq!(pick_launch_dir(None, "", r"C:\Tools\Green\app.exe"), r"C:\Tools\Green");
+    }
 }

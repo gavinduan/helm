@@ -562,7 +562,9 @@ pub fn extract(target: &str, px: i32) -> Result<Vec<u8>, String> {
 /// Linux 的速达图标：读 .desktop 的 Icon= 并找图标文件（数据目录由调用方给，便于测试）。
 /// - Icon= 绝对路径且存在：PNG 直接用；SVG 用 rsvg-convert 渲染；渲染失败或其它格式退占位 PNG。
 /// - 否则按 Icon= 的主题名在 hicolor / icons / pixmaps（以及其它主题）里找；找不到 → Err。
-/// - .desktop 没有 Icon=、或目标不是 .desktop → Err（UI 退回首字母色块）。
+/// - v0.100：目标不是 .desktop（手动添加的绿色软件：AppImage / 可执行文件 / .sh 脚本）→ 占位 PNG
+///   （与 macOS 一致，卡片至少有个可辨识的图标；不再退回首字母色块）。
+/// - .desktop 没有 Icon= 或声明了但找不到图标文件 → Err（UI 退回首字母色块）。
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn extract_linux_with_roots(target: &str, px: i32, data_roots: &[PathBuf]) -> Result<Vec<u8>, String> {
     let px = clamp_icon_px(px);
@@ -571,7 +573,7 @@ fn extract_linux_with_roots(target: &str, px: i32, data_roots: &[PathBuf]) -> Re
         return Err("没有可提取图标的目标".into());
     }
     if !t.to_lowercase().ends_with(".desktop") {
-        return Err(format!("不是 .desktop 入口，没有可提取的图标：{target}"));
+        return placeholder_png(px, target);
     }
     let icon = crate::apps::desktop_icon_value(Path::new(t))
         .ok_or_else(|| format!(".desktop 没有声明 Icon：{target}"))?;

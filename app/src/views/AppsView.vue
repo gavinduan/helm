@@ -6,9 +6,12 @@
 // v0.62：手动条目还可以就地改名 / 换路径（只改登记；扫描出来的条目不动）。
 // v0.97：速达支持自定义——任何条目都能改显示名（别名，原名与次数保留）、置顶、隐藏；
 // 隐藏的收进「已隐藏 N」，随时恢复。手动条目仍可改路径 / 移除。
+// v0.100：绿色软件手动添加增强——可选填「启动参数」与「工作目录」（任意条目在自定义面板里也能加/清），
+// 面板占位与提示按平台给（app_info.os，Windows / macOS / Linux 各自口径），拖拽导入仍按平台校验。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ensureIcons, iconOf, iconVersion, refreshIcons } from "../lib/appIcons";
 import { appOrder, cleanAlias, displayName, hasAlias } from "../lib/appDisplay";
+import { hasLaunchText, launchBadge, launchNote, manualOs, manualTip, type ManualOs } from "../lib/appManual";
 import { ago, inTauri, invoke, type AppAddSkip, type AppImportOutcome, type AppItem, type AppLaunch } from "../lib/ipc";
 import { bumpApps } from "../lib/bus";
 
@@ -33,6 +36,11 @@ const addError = ref("");
 const addBusy = ref(false);
 const addNameEl = ref<HTMLInputElement | null>(null);
 const addTargetEl = ref<HTMLInputElement | null>(null);
+// v0.100：可选启动参数与工作目录（绿色软件常用：--portable、指定数据目录等）。
+const addArgs = ref("");
+const addDir = ref("");
+const os = ref<ManualOs>("windows");
+const tip = computed(() => manualTip(os.value));
 const removeFor = ref<number | null>(null);
 const removing = ref(false);
 let removeTimer = 0;
@@ -54,6 +62,9 @@ const editBusy = ref(false);
 const editNameEl = ref<HTMLInputElement | null>(null);
 const editTargetEl = ref<HTMLInputElement | null>(null);
 const editTitle = ref("");
+// v0.100：编辑面板也带启动参数 / 工作目录。
+const editArgs = ref("");
+const editDir = ref("");
 
 // v0.97：自定义小面板（改名 / 置顶 / 隐藏 / 恢复），一次只对一条。
 const custom = ref<AppItem | null>(null);
@@ -61,6 +72,10 @@ const customAlias = ref("");
 const customError = ref("");
 const customBusy = ref(false);
 const customEl = ref<HTMLInputElement | null>(null);
+// v0.100：自定义面板里的启动参数 / 工作目录（扫描出来的条目也能加）。
+const customArgs = ref("");
+const customDir = ref("");
+const customArgsEl = ref<HTMLInputElement | null>(null);
 
 function errText(e: unknown) {
   // Tauri 的 invoke 报错带一层 "Error: " 前缀，提示里去掉。
@@ -86,6 +101,13 @@ async function load() {
     all.value = await invoke<AppItem[]>("app_list", { limit: 1000 });
     hiddenApps.value = await invoke<AppItem[]>("app_hidden_list");
     ensureIcons([...all.value, ...hiddenApps.value].map((a) => a.id));
+    // v0.100：手动添加面板的占位与提示按平台给（以 app_info.os 为准；拿不到时保持原值）。
+    try {
+      const info = await invoke<{ os?: string }>("app_info");
+      os.value = manualOs(info?.os);
+    } catch {
+      // app_info 失败不影响速达列表。
+    }
     // 自定义面板对着的那条如果被藏起来 / 移除了，就收起来。
     if (custom.value) {
       const still = [...all.value, ...hiddenApps.value].find((x) => x.id === custom.value!.id);
@@ -160,6 +182,9 @@ function openAdd(prefill = "") {
   if (!adding.value) {
     addName.value = "";
     addTarget.value = prefill;
+    // v0.100：每次打开都从空的可选启动设置开始，避免把上一条的参数带过来。
+    addArgs.value = "";
+    addDir.value = "";
   }
   adding.value = true;
   removeFor.value = null;
@@ -186,7 +211,13 @@ async function submitAdd() {
   addError.value = "";
   skips.value = [];
   try {
-    const got = await invoke<AppItem>("app_add", { name: name || null, target });
+    // v0.100：args / work_dir 是可选的启动参数与工作目录（空串由后端存成 null）。
+    const got = await invoke<AppItem>("app_add", {
+      name: name || null,
+      target,
+      args: addArgs.value.trim(),
+      work_dir: addDir.value.trim(),
+    });
     await load();
     adding.value = false;
     bumpApps();
@@ -209,6 +240,9 @@ function openEdit(a: AppItem) {
   editTitle.value = a.name;
   editName.value = a.name;
   editTarget.value = a.target;
+  // v0.100：回填这条已登记的启动参数与工作目录。
+  editArgs.value = a.launch_args ?? "";
+  editDir.value = a.launch_dir ?? "";
   editing.value = true;
   custom.value = null;
   // 打开就把名字全选：直接键入就是改名，不用先清空。
@@ -248,8 +282,18 @@ async function submitEdit() {
   }
   const oldName = src.name;
   const oldTarget = src.target;
+  // v0.100：启动参数与工作目录按 trim 后的值比较，没填与空串等价。
+  const args = editArgs.value.trim();
+  const workDir = editDir.value.trim();
+  const oldArgs = (src.launch_args ?? "").trim();
+  const oldDir = (src.launch_dir ?? "").trim();
   // 什么都没改：不写库，直接收起。
-  if (name === oldName && target.toLowerCase() === oldTarget.toLowerCase()) {
+  if (
+    name === oldName &&
+    target.toLowerCase() === oldTarget.toLowerCase() &&
+    args === oldArgs &&
+    workDir === oldDir
+  ) {
     editing.value = false;
     editId.value = null;
     editError.value = "";
@@ -259,7 +303,7 @@ async function submitEdit() {
   editBusy.value = true;
   editError.value = "";
   try {
-    const got = await invoke<AppItem>("app_update", { id, name, target });
+    const got = await invoke<AppItem>("app_update", { id, name, target, args, work_dir: workDir });
     await load();
     // 换了路径：这个 id 的图标要按新目标重取（旧缓存是旧路径的图标）。
     if (got.target.toLowerCase() !== oldTarget.toLowerCase()) refreshIcons([id]);
@@ -268,6 +312,7 @@ async function submitEdit() {
     bumpApps();
     if (got.target.toLowerCase() !== oldTarget.toLowerCase()) say(`已更新「${got.name}」· 换到新路径`);
     else if (got.name !== oldName) say(`已把「${oldName}」改名为「${got.name}」`);
+    else if (args !== oldArgs || workDir !== oldDir) say(`已更新「${got.name}」的启动设置`);
     else say(`已更新「${got.name}」`);
   } catch (e) {
     editError.value = errText(e);
@@ -325,6 +370,9 @@ function openCustom(a: AppItem) {
   customError.value = "";
   custom.value = a;
   customAlias.value = hasAlias(a) ? displayName(a) : "";
+  // v0.100：回填启动参数与工作目录（没有就是空串，保存时留空 = 不改）。
+  customArgs.value = a.launch_args ?? "";
+  customDir.value = a.launch_dir ?? "";
   window.setTimeout(() => {
     customEl.value?.focus();
     customEl.value?.select();
@@ -338,7 +386,10 @@ function closeCustom() {
 }
 
 /** 调 app_customize：后端返回更新后的整条，按它刷新本地的 all / hidden 两份列表。 */
-async function patchCustom(a: AppItem, patch: { alias?: string | null; pinned?: boolean; hidden?: boolean }) {
+async function patchCustom(
+  a: AppItem,
+  patch: { alias?: string | null; pinned?: boolean; hidden?: boolean; args?: string | null; work_dir?: string | null },
+) {
   const got = await invoke<AppItem>("app_customize", { id: a.id, ...patch });
   // 原地改引用里的那条（all 或 hiddenApps），避免等 load 的闪烁。
   const swap = (list: AppItem[]) => {
@@ -392,6 +443,35 @@ async function submitCustom() {
     custom.value = null;
     if (want === null) say(`已恢复原名「${got.name}」`);
     else say(`已把「${got.name}」显示为「${displayName(got)}」`);
+  } catch (e) {
+    customError.value = errText(e);
+  } finally {
+    customBusy.value = false;
+  }
+}
+
+/** v0.100：只保存启动设置（启动参数 / 工作目录）。扫描出来的条目也能加——给绿色软件或 Office 快捷方式带上 --portable 之类。 */
+async function submitLaunch() {
+  if (customBusy.value || !custom.value) return;
+  const a = custom.value;
+  const args = customArgs.value.trim();
+  const workDir = customDir.value.trim();
+  const oldArgs = (a.launch_args ?? "").trim();
+  const oldDir = (a.launch_dir ?? "").trim();
+  if (args === oldArgs && workDir === oldDir) {
+    custom.value = null;
+    customError.value = "";
+    say("没有改动");
+    return;
+  }
+  customBusy.value = true;
+  customError.value = "";
+  try {
+    // 清空必须传空串：args / work_dir 是 Option 参数，传 null 会被当成「没传」保持原样。
+    const got = await patchCustom(a, { args, work_dir: workDir });
+    custom.value = null;
+    const badge = launchBadge(got);
+    say(badge ? `已保存「${displayName(got)}」的启动设置 · ${badge}` : `已清空「${displayName(got)}」的启动设置`);
   } catch (e) {
     customError.value = errText(e);
   } finally {
@@ -585,6 +665,8 @@ function cardTitle(a: AppItem) {
   const bits = [displayName(a)];
   if (hasAlias(a)) bits.push(`原名：${a.name}`);
   bits.push(a.target);
+  // v0.100：带启动参数 / 指定工作目录的条目，在悬浮提示里把设置也写出来。
+  bits.push(...launchNote(a));
   return bits.join("\n");
 }
 </script>
@@ -624,7 +706,8 @@ function cardTitle(a: AppItem) {
             ref="addTargetEl"
             v-model="addTarget"
             class="fld"
-            placeholder="C:\Tools\某工具.exe"
+            data-add-target
+            :placeholder="tip.pathPlaceholder"
             spellcheck="false"
             autocomplete="off"
             @keydown.enter="submitAdd"
@@ -637,7 +720,8 @@ function cardTitle(a: AppItem) {
             ref="addNameEl"
             v-model="addName"
             class="fld"
-            placeholder="默认取文件名"
+            data-add-name
+            :placeholder="tip.namePlaceholder"
             maxlength="40"
             spellcheck="false"
             autocomplete="off"
@@ -645,10 +729,40 @@ function cardTitle(a: AppItem) {
             @keydown.esc="closeAdd"
           />
         </label>
-        <button class="mini pri" :disabled="addBusy" @click="submitAdd">{{ addBusy ? "添加中…" : "添加" }}</button>
+        <button class="mini pri" data-add-submit :disabled="addBusy" @click="submitAdd">{{ addBusy ? "添加中…" : "添加" }}</button>
+      </div>
+      <div class="addrow adv">
+        <label class="addf grow">
+          <span>启动参数<em>绿色软件常用，可不填</em></span>
+          <input
+            v-model="addArgs"
+            class="fld"
+            data-add-args
+            :placeholder="tip.argsPlaceholder"
+            maxlength="1000"
+            spellcheck="false"
+            autocomplete="off"
+            @keydown.enter="submitAdd"
+            @keydown.esc="closeAdd"
+          />
+        </label>
+        <label class="addf grow">
+          <span>工作目录<em>可不填，留空用程序所在目录</em></span>
+          <input
+            v-model="addDir"
+            class="fld"
+            data-add-dir
+            :placeholder="tip.dirPlaceholder"
+            maxlength="500"
+            spellcheck="false"
+            autocomplete="off"
+            @keydown.enter="submitAdd"
+            @keydown.esc="closeAdd"
+          />
+        </label>
       </div>
       <p v-if="addError" class="adderr">{{ addError }}</p>
-      <p v-else class="addhint">只收 .exe / .lnk / .bat / .cmd 的完整路径；只记在速达里，不复制文件、不改开始菜单。也可以把程序文件直接拖到这一页。</p>
+      <p v-else class="addhint">{{ tip.hint }} 启动参数与工作目录可不填；带空格的路径或参数用双引号包住。</p>
     </section>
 
     <section v-if="editing" class="addbox editbox" aria-label="编辑手动添加的应用">
@@ -659,7 +773,8 @@ function cardTitle(a: AppItem) {
             ref="editNameEl"
             v-model="editName"
             class="fld"
-            placeholder="默认取文件名"
+            data-edit-name
+            :placeholder="tip.namePlaceholder"
             maxlength="40"
             spellcheck="false"
             autocomplete="off"
@@ -673,24 +788,55 @@ function cardTitle(a: AppItem) {
             ref="editTargetEl"
             v-model="editTarget"
             class="fld"
-            placeholder="C:\Tools\某工具.exe"
+            data-edit-target
+            :placeholder="tip.pathPlaceholder"
             spellcheck="false"
             autocomplete="off"
             @keydown.enter="submitEdit"
             @keydown.esc="closeEdit"
           />
         </label>
-        <button class="mini pri" :disabled="editBusy" @click="submitEdit">{{ editBusy ? "保存中…" : "保存" }}</button>
-        <button class="mini" :disabled="editBusy" @click="closeEdit">取消</button>
+        <button class="mini pri" data-edit-save :disabled="editBusy" @click="submitEdit">{{ editBusy ? "保存中…" : "保存" }}</button>
+        <button class="mini" data-edit-cancel :disabled="editBusy" @click="closeEdit">取消</button>
+      </div>
+      <div class="addrow adv">
+        <label class="addf grow">
+          <span>启动参数<em>可不填</em></span>
+          <input
+            v-model="editArgs"
+            class="fld"
+            data-edit-args
+            :placeholder="tip.argsPlaceholder"
+            maxlength="1000"
+            spellcheck="false"
+            autocomplete="off"
+            @keydown.enter="submitEdit"
+            @keydown.esc="closeEdit"
+          />
+        </label>
+        <label class="addf grow">
+          <span>工作目录<em>可不填</em></span>
+          <input
+            v-model="editDir"
+            class="fld"
+            data-edit-dir
+            :placeholder="tip.dirPlaceholder"
+            maxlength="500"
+            spellcheck="false"
+            autocomplete="off"
+            @keydown.enter="submitEdit"
+            @keydown.esc="closeEdit"
+          />
+        </label>
       </div>
       <p v-if="editError" class="adderr">{{ editError }}</p>
-      <p v-else class="addhint">只改这条在速达里的登记：使用次数保留，不移动、不复制磁盘上的程序文件；打开时用新路径。按 Esc 取消。</p>
+      <p v-else class="addhint">{{ tip.editHint }}</p>
     </section>
 
     <section v-if="custom" class="addbox custombox" aria-label="自定义应用">
       <div class="addrow">
         <label class="addf grow">
-          <span>显示名字<em>正在自定义「{{ custom.name }}」</em></span>
+          <span>显示名字<em>正在自定义「{{ shownName(custom) }}」</em></span>
           <input
             ref="customEl"
             v-model="customAlias"
@@ -711,8 +857,40 @@ function cardTitle(a: AppItem) {
         <button class="mini" :disabled="customBusy" data-custom-hide title="从全部 / 常用 / 停靠栏里收起，可在「已隐藏」恢复" @click="hideApp(custom)">隐藏</button>
         <button class="mini" :disabled="customBusy" data-custom-close @click="closeCustom">取消</button>
       </div>
+      <div class="addrow adv">
+        <label class="addf grow">
+          <span>启动参数<em>绿色软件常带 --portable 之类；扫描出来的条目也能加</em></span>
+          <input
+            ref="customArgsEl"
+            v-model="customArgs"
+            class="fld"
+            data-custom-args
+            :placeholder="tip.argsPlaceholder"
+            maxlength="1000"
+            spellcheck="false"
+            autocomplete="off"
+            @keydown.enter="submitLaunch"
+            @keydown.esc="closeCustom"
+          />
+        </label>
+        <label class="addf grow">
+          <span>工作目录<em>留空 = 用程序自己的目录</em></span>
+          <input
+            v-model="customDir"
+            class="fld"
+            data-custom-dir
+            :placeholder="tip.dirPlaceholder"
+            maxlength="500"
+            spellcheck="false"
+            autocomplete="off"
+            @keydown.enter="submitLaunch"
+            @keydown.esc="closeCustom"
+          />
+        </label>
+        <button class="mini pri" :disabled="customBusy" data-custom-launch @click="submitLaunch">{{ customBusy ? "保存中…" : "保存启动设置" }}</button>
+      </div>
       <p v-if="customError" class="adderr">{{ customError }}</p>
-      <p v-else class="addhint">显示名只是界面上的叫法：原名、启动次数、图标与路径都不动；留空保存就回到原名。置顶会排到「全部」与首屏速达卡最前；隐藏后不占常用与停靠栏，随时能在页面底部「已隐藏」里恢复。按 Esc 收起。</p>
+      <p v-else class="addhint">显示名只是界面上的叫法：原名、启动次数、图标与路径都不动；留空保存就回到原名。置顶会排到「全部」与首屏速达卡最前；隐藏后不占常用与停靠栏，随时能在页面底部「已隐藏」里恢复。启动参数与工作目录保存后，下次点开会按这里的设置启动（参数追加在程序自带参数之后）。按 Esc 收起。</p>
     </section>
 
     <div v-if="skips.length" class="skips">
@@ -738,10 +916,11 @@ function cardTitle(a: AppItem) {
               <span v-else class="ico" :style="{ '--h': hue(a.name) }">{{ initial(a.name) }}</span>
               <span class="nm">{{ shownName(a) }}</span>
               <span class="sub">{{ a.launch_count }} 次</span>
+              <span v-if="launchBadge(a)" class="lbadge" data-lbadge :title="launchNote(a).join('\n')">{{ launchBadge(a) }}</span>
             </button>
             <span v-if="a.pinned" class="pinmark" title="已置顶">★</span>
             <div class="appacts">
-              <button class="appbtn" :class="{ on: custom && custom.id === a.id }" data-act="custom" :title="'自定义：改名 / 置顶 / 隐藏'" aria-label="自定义应用" @click="openCustom(a)">⋯</button>
+              <button class="appbtn" :class="{ on: custom && custom.id === a.id }" data-act="custom" :title="'自定义：改名 / 启动参数 / 置顶 / 隐藏'" aria-label="自定义应用" @click="openCustom(a)">⋯</button>
               <template v-if="a.kind === 'manual'">
                 <button class="appbtn" :class="{ on: editing && editId === a.id }" data-act="edit" title="编辑路径：手动添加的应用可换路径" aria-label="编辑手动添加的应用" @click="openEdit(a)">✎</button>
                 <button class="appbtn del" :class="{ armed: removeFor === a.id }" data-act="remove" :title="removeFor === a.id ? '再点一次确认移除（只删登记，不删文件）' : '移除手动添加的应用'" @click="removeOne(a)">{{ removeFor === a.id ? (removing ? "…" : "确认？") : "×" }}</button>
@@ -760,10 +939,11 @@ function cardTitle(a: AppItem) {
               <span v-else class="ico" :style="{ '--h': hue(a.name) }">{{ initial(a.name) }}</span>
               <span class="nm">{{ shownName(a) }}</span>
               <span class="sub">{{ meta(a) }}</span>
+              <span v-if="launchBadge(a)" class="lbadge" data-lbadge :title="launchNote(a).join('\n')">{{ launchBadge(a) }}</span>
             </button>
             <span v-if="a.pinned" class="pinmark" title="已置顶">★</span>
             <div class="appacts">
-              <button class="appbtn" :class="{ on: custom && custom.id === a.id }" data-act="custom" :title="'自定义：改名 / 置顶 / 隐藏'" aria-label="自定义应用" @click="openCustom(a)">⋯</button>
+              <button class="appbtn" :class="{ on: custom && custom.id === a.id }" data-act="custom" :title="'自定义：改名 / 启动参数 / 置顶 / 隐藏'" aria-label="自定义应用" @click="openCustom(a)">⋯</button>
               <template v-if="a.kind === 'manual'">
                 <button class="appbtn" :class="{ on: editing && editId === a.id }" data-act="edit" title="编辑路径：手动添加的应用可换路径" aria-label="编辑手动添加的应用" @click="openEdit(a)">✎</button>
                 <button class="appbtn del" :class="{ armed: removeFor === a.id }" data-act="remove" :title="removeFor === a.id ? '再点一次确认移除（只删登记，不删文件）' : '移除手动添加的应用'" @click="removeOne(a)">{{ removeFor === a.id ? (removing ? "…" : "确认？") : "×" }}</button>
@@ -791,6 +971,7 @@ function cardTitle(a: AppItem) {
                 <span v-else class="ico" :style="{ '--h': hue(a.name) }">{{ initial(a.name) }}</span>
                 <span class="nm">{{ shownName(a) }}</span>
                 <span class="sub">{{ meta(a) }}</span>
+                <span v-if="launchBadge(a)" class="lbadge" data-lbadge :title="launchNote(a).join('\n')">{{ launchBadge(a) }}</span>
               </button>
               <div class="appacts">
                 <button class="appbtn wide" data-act="restore" title="恢复到速达" @click="restoreApp(a)">恢复</button>
@@ -1045,6 +1226,31 @@ h2 {
 }
 .addf.grow {
   flex: 1 1 auto;
+}
+/* v0.100：第二行可选启动设置（参数 / 工作目录）比第一行窄一点，避免和主按钮抢宽度 */
+.addrow.adv {
+  margin-top: 2px;
+}
+.addrow.adv .addf {
+  flex: 1 1 200px;
+}
+.addrow.adv .mini.pri {
+  align-self: flex-end;
+}
+/* v0.100：带启动参数 / 指定目录的卡片小标记 */
+.lbadge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgb(var(--amber-rgb) / 0.12);
+  color: var(--amber-fg);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 8px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
 }
 .addf.nmf {
   flex: 0 1 220px;

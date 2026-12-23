@@ -21,7 +21,7 @@ v0.99 把 macOS / Linux 从早期「能编译的桩」补齐为主体系统集�
 # 前端
 cd app
 npx vue-tsc --noEmit
-npm run selftest                      # 16 个纯函数模块 / 968 项断言
+npm run selftest                      # 17 个纯函数模块 / 992 项断言（随版本增长，以实际输出为准）
 
 # Rust（本机是哪个平台就跑哪个；CI 会三平台都跑）
 cargo test --manifest-path src-tauri/Cargo.toml --lib
@@ -37,8 +37,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 `.github/workflows/ci.yml`（push / PR）：
 
-- **前端**：`vue-tsc --noEmit` + `npm run selftest`（16 模块 968 断言）。
-- **Rust 单测**：Windows `windows-latest`（395 passed）、macOS `macos-15-intel`（386 passed）、Linux `ubuntu-22.04`（386 passed）。macOS arm64 在 Intel runner 上交叉编译，因为 Arm64 hosted runner 排队不稳定。
+- **前端**：`vue-tsc --noEmit` + `npm run selftest`（v0.100 起 17 模块 992 断言）。
+- **Rust 单测**：Windows `windows-latest`（v0.99.0 为 395 passed，v0.100 本地 Windows 400 passed）、macOS `macos-15-intel`（386 passed）、Linux `ubuntu-22.04`（386 passed）。macOS arm64 在 Intel runner 上交叉编译，因为 Arm64 hosted runner 排队不稳定。
 - **构建校验（5 平台）**：Windows x64（`windows-latest`）、Windows arm64（`windows-11-arm`）、macOS arm64（`macos-15-intel` 交叉编译）、macOS x64、Linux x64（`ubuntu-22.04`）。
 
 发版：推送与 `app/package.json` 一致的 `v*` 标签或手动触发 `release.yml` → `build.yml` 构建五平台产物，`scripts/make-release-feed.mjs` 生成 `SHA256SUMS.txt` 与签名更新清单，创建 GitHub Release。详见 [app/README.md 的 CI / 发行段](./app/README.md) 与 [docs/UPDATE.md](./docs/UPDATE.md)。

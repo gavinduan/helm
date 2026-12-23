@@ -455,13 +455,16 @@ pub fn app_icons(state: State<'_, AppState>, ids: Vec<i64>) -> Result<Vec<Option
 
 /// 速达手动添加（v0.59）：登记一个开始菜单扫不到的绿色软件或快捷方式。
 /// 只记路径，不复制文件；name 留空时取文件名（不带扩展名）。
-#[tauri::command]
+/// v0.100：加可选启动参数 args 与工作目录 work_dir（snake_case，前端按同名传）。
+#[tauri::command(rename_all = "snake_case")]
 pub fn app_add(
     state: State<'_, AppState>,
     name: Option<String>,
     target: String,
+    args: Option<String>,
+    work_dir: Option<String>,
 ) -> Result<crate::apps::App, String> {
-    crate::apps::add_manual(db(&state), name.as_deref(), &target)
+    crate::apps::add_manual_with(db(&state), name.as_deref(), &target, args.as_deref(), work_dir.as_deref())
 }
 
 /// 移除手动添加的应用：只删速达里的登记行，不碰磁盘上的程序文件。
@@ -478,27 +481,34 @@ pub fn app_import_paths(state: State<'_, AppState>, paths: Vec<String>) -> Resul
 
 /// 编辑手动添加的条目（v0.62）：改名 / 换路径，或两者一起改；没传的字段保持原样。
 /// 只改登记，不移动磁盘上的程序文件；扫描出来的条目不能在这里改。
-#[tauri::command]
+/// v0.100：再加可选的启动参数 args 与工作目录 work_dir（没传的保持原样，空串清空）。
+#[tauri::command(rename_all = "snake_case")]
 pub fn app_update(
     state: State<'_, AppState>,
     id: i64,
     name: Option<String>,
     target: Option<String>,
+    args: Option<String>,
+    work_dir: Option<String>,
 ) -> Result<crate::apps::App, String> {
-    crate::apps::update_manual(db(&state), id, name.as_deref(), target.as_deref())
+    crate::apps::update_manual_with(db(&state), id, name.as_deref(), target.as_deref(), args.as_deref(), work_dir.as_deref())
 }
 
 /// 速达自定义（v0.97）：改名（alias，空串=回到原名）、置顶（pinned）、隐藏（hidden）。
 /// 三个都可选，没传的保持原样；扫描出来的与手动添加的都生效。只改登记，不动磁盘文件。
-#[tauri::command]
+/// v0.100：再加 args（启动参数）与 work_dir（工作目录）：扫描出来的 exe / .desktop 也能加参数；
+/// 空串 = 清掉，没传 = 保持原样。
+#[tauri::command(rename_all = "snake_case")]
 pub fn app_customize(
     state: State<'_, AppState>,
     id: i64,
     alias: Option<String>,
     pinned: Option<bool>,
     hidden: Option<bool>,
+    args: Option<String>,
+    work_dir: Option<String>,
 ) -> Result<crate::apps::App, String> {
-    let patch = crate::apps::AppCustomize { alias, pinned, hidden };
+    let patch = crate::apps::AppCustomize { alias, pinned, hidden, args, work_dir };
     crate::apps::customize(db(&state), id, &patch)
 }
 

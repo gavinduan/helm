@@ -529,9 +529,15 @@ ALTER TABLE apps ADD COLUMN alias TEXT;
 ALTER TABLE apps ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE apps ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
 "#;
+/// M0024：速达手动添加绿色软件（v0.100）。给任意速达条目加可选的启动参数与工作目录：
+/// launch_args 是用户填写的参数串（原样保存，启动时追加在程序自带参数之后）；launch_dir 是工作目录（空 = 程序自己的目录）。
+const M0024: &str = r#"
+ALTER TABLE apps ADD COLUMN launch_args TEXT;
+ALTER TABLE apps ADD COLUMN launch_dir TEXT;
+"#;
 const MIGRATIONS: &[&str] = &[
     M0001, M0002, M0003, M0004, M0005, M0006, M0007, M0008, M0009, M0010, M0011, M0012, M0013,
-    M0014, M0015, M0016, M0017, M0018, M0019, M0020, M0021, M0022, M0023,
+    M0014, M0015, M0016, M0017, M0018, M0019, M0020, M0021, M0022, M0023, M0024,
 ];
 
 /// 当前代码预期的数据库 schema 版本（迁移条数）。备份校验用：备份比它新就拒绝恢复。

@@ -1,6 +1,6 @@
 [package]
 name = "helm"
-version = "0.99.0"
+version = "0.100.0"
 description = "Helm — 个人 PC 控制中心"
 authors = ["GavinDuan"]
 license = "MIT"

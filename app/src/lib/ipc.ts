@@ -105,6 +105,10 @@ export interface AppItem {
   pinned?: boolean;
   /** v0.97 隐藏：不在全部 / 常用 / 停靠栏里露面，可在「已隐藏」里恢复。 */
   hidden?: boolean;
+  /** v0.100 启动参数：原样追加在命令 / 快捷方式自带参数之后。null = 没填。 */
+  launch_args?: string | null;
+  /** v0.100 工作目录：启动时的工作目录；null = 用程序自己的目录。 */
+  launch_dir?: string | null;
 }
 
 export interface AppInfo {
@@ -1009,12 +1013,29 @@ export interface PeekItem {
   image: string | null;
 }
 
+/** v0.100：浏览器预览版里的启动参数 / 工作目录清洗，与 Rust apps::clean_launch_args / clean_launch_dir 同一口径。 */
+function appArgsClean(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  const t = String(raw).trim();
+  if (!t) return null;
+  if (/[\u0000-\u001f\u007f]/.test(t)) throw "启动参数不能包含换行或控制字符";
+  if ([...t].length > 1000) throw "启动参数最多 1000 个字";
+  return t;
+}
+function appDirClean(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  const t = String(raw).trim().replace(/^"+|"+$/g, "").trim();
+  if (!t) return null;
+  if (/[\u0000-\u001f\u007f]/.test(t)) throw "工作目录不能包含换行或控制字符";
+  if ([...t].length > 500) throw "工作目录最多 500 个字";
+  return t;
+}
 const mock: Record<string, (a: any) => unknown> = {
   app_ready: () => null,
   // 浏览器预览里没有 WinRT 定位：给一个固定的杭州坐标，让天气那条路能走通。
   geo_locate: () => ({ lat: 30.2937, lon: 120.1614, accuracy: 1200 }),
   app_info: () => ({
-    version: "0.99.0",
+    version: "0.100.0",
     data_dir: "%APPDATA%\\Helm",
     db_path: "%APPDATA%\\Helm\\app.db",
     portable: false,
@@ -1777,7 +1798,10 @@ const mock: Record<string, (a: any) => unknown> = {
     if (old) throw "已经在速达里了：「" + old.name + "」";
     const rawName = String(a.name ?? "").trim() || target.slice(target.lastIndexOf("\\") + 1).replace(/\.[^.]+$/, "").trim();
     if (rawName.length > 40) throw "应用名字最多 40 个字";
-    const item: AppItem = { id: Math.max(0, ...mem.apps.map((i) => i.id)) + 1, name: rawName, kind: "manual", target, category: null, launch_count: 0, last_launched_at: null, alias: null, pinned: false, hidden: false };
+    // v0.100：可选启动参数 / 工作目录，先校验再建行（失败不留半条）。
+    const args = appArgsClean(a.args);
+    const dir = appDirClean(a.work_dir);
+    const item: AppItem = { id: Math.max(0, ...mem.apps.map((i) => i.id)) + 1, name: rawName, kind: "manual", target, category: null, launch_count: 0, last_launched_at: null, alias: null, pinned: false, hidden: false, launch_args: args, launch_dir: dir };
     mem.apps.push(item);
     return item;
   },
@@ -1794,9 +1818,14 @@ const mock: Record<string, (a: any) => unknown> = {
     }
     const pinned = a.pinned !== undefined && a.pinned !== null ? !!a.pinned : !!x.pinned;
     const hidden = a.hidden !== undefined && a.hidden !== null ? !!a.hidden : !!x.hidden;
+    // v0.100：args（启动参数）与 work_dir（工作目录）：没传保持原样；空串 = 清掉。
+    const args = a.args !== undefined && a.args !== null ? appArgsClean(a.args) : (x.launch_args ?? null);
+    const dir = a.work_dir !== undefined && a.work_dir !== null ? appDirClean(a.work_dir) : (x.launch_dir ?? null);
     x.alias = alias;
     x.pinned = pinned;
     x.hidden = hidden;
+    x.launch_args = args;
+    x.launch_dir = dir;
     return x;
   },
   app_remove: (a) => {
@@ -1832,6 +1861,9 @@ const mock: Record<string, (a: any) => unknown> = {
       if (name.length > 40) throw "应用名字最多 40 个字";
       if (!name) throw "应用名字不能为空";
     }
+    // v0.100：args / work_dir 没传保持原样，空串清掉（清成 null）。
+    const args = a.args !== undefined && a.args !== null ? appArgsClean(a.args) : (x.launch_args ?? null);
+    const dir = a.work_dir !== undefined && a.work_dir !== null ? appDirClean(a.work_dir) : (x.launch_dir ?? null);
     let target = x.target;
     if (a.target !== undefined && a.target !== null) {
       target = String(a.target).trim().replace(/^"+|"+$/g, "").trim().split("/").join("\\");
@@ -1846,6 +1878,8 @@ const mock: Record<string, (a: any) => unknown> = {
     }
     x.name = name;
     x.target = target;
+    x.launch_args = args;
+    x.launch_dir = dir;
     return { ...x };
   },
   settings_stats: () => ({
@@ -2779,7 +2813,7 @@ const mock: Record<string, (a: any) => unknown> = {
   // 自动更新（v0.85）：浏览器预览没有签名公钥与文件系统，只回一份「没配置清单」的状态。
   update_state: () => ({
     feed: String(mem.settings["mock.update.feed"] || ""),
-    current: "0.99.0",
+    current: "0.100.0",
     latest: "",
     url: "",
     sha256: "",
@@ -2799,7 +2833,7 @@ const mock: Record<string, (a: any) => unknown> = {
     const f = String(mem.settings["mock.update.feed"] || "");
     if (!f) throw "还没配置清单地址——去 设置 → 通用 → 更新 填一个";
     return {
-      feed: f, current: "0.99.0", latest: "0.99.0", url: "", sha256: "",
+      feed: f, current: "0.100.0", latest: "0.100.0", url: "", sha256: "",
       available: false, downloaded: false, path: null, bytes: 0, checked_at: Date.now(),
       note: "已是最新（0.95.0）",
     };
@@ -2823,7 +2857,7 @@ const mock: Record<string, (a: any) => unknown> = {
     if (pass.length < 4) throw "同步口令至少 4 个字符";
     const at = Date.now();
     mem.syncLast = { action: "push", at, bytes: 4096, created_at: at, device: "预览", counts: { notes: 13, todos: 11, events: 9, memory: 0, folders: 0, tags: 0, apps: 0, settings: 40 } };
-    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: at, device: "预览", app_version: "0.99.0", modified_at: at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
+    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: at, device: "预览", app_version: "0.100.0", modified_at: at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
   },
   sync_pull: (a) => {
     const pass = String(a.pass || "");
@@ -2831,7 +2865,7 @@ const mock: Record<string, (a: any) => unknown> = {
     if (!mem.syncLast) throw "同步目录里还没有云端快照——先在有一份数据的机器上点「上传」";
     const at = Date.now();
     mem.syncLast = { ...mem.syncLast, action: "pull", at, safety: "安全快照（预览）" };
-    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: mem.syncLast.created_at, device: "预览", app_version: "0.99.0", modified_at: mem.syncLast.created_at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
+    return { dir: String(mem.settings["mock.sync.dir"] || ""), resolved: "（预览：没有真实目录）", remote: { path: "（预览）helm-sync.helm", bytes: 4096, created_at: mem.syncLast.created_at, device: "预览", app_version: "0.100.0", modified_at: mem.syncLast.created_at, counts: mem.syncLast.counts }, last: mem.syncLast, problem: null };
   },
   mobile_state: () => {
     const on = mem.settings["mock.mobile.on"] === "1";
